@@ -1,6 +1,7 @@
 import asyncio
 import ctypes
 import hashlib
+import hmac
 import logging
 from logging.handlers import RotatingFileHandler
 import math
@@ -30,7 +31,7 @@ os.environ["TMP"] = str(TEMP_DIR)
 tempfile.tempdir = str(TEMP_DIR)
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters, Update
 from telegram.constants import ChatAction
 from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
@@ -52,6 +53,9 @@ SALVAR_COPIA_LOCAL = os.getenv("SALVAR_COPIA_LOCAL", "false").strip().lower() in
 if SALVAR_COPIA_LOCAL:
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
+# Segredo criptográfico compartilhado automaticamente entre a Nuvem e o PC Auxiliar
+WORKER_SECRET = hmac.new((TOKEN or "").encode(), b"baixaki-hybrid-v1", hashlib.sha256).hexdigest()
+
 # Detecta automaticamente variáveis de ambiente de provedores Cloud (Render, Koyeb, Railway, etc.)
 PORTA_CLOUD = os.getenv("PORT")
 KOYEB_DOMAIN = os.getenv("KOYEB_PUBLIC_DOMAIN")
@@ -63,7 +67,7 @@ WEBHOOK_URL = (
     or (f"https://{RAILWAY_DOMAIN}" if RAILWAY_DOMAIN else None)
 )
 
-# Suporte opcional a cookies (útil caso algum site exija sessão em IP de nuvem)
+# Suporte opcional a cookies
 COOKIES_TXT_CONTEUDO = os.getenv("COOKIES_TXT", "").strip()
 ARQUIVO_COOKIES = BASE_DIR / "cookies.txt"
 if COOKIES_TXT_CONTEUDO:
@@ -91,17 +95,22 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 # Limites de tamanho
-MAX_TELEGRAM_BYTES = int(49.0 * 1024 * 1024)  # 49 MB por arquivo enviado ao Telegram
-MAX_DOWNLOAD_TOTAL_BYTES = 450 * 1024 * 1024  # Limite seguro de 450 MB para não estourar disco de container grátis
+MAX_TELEGRAM_BYTES = int(49.0 * 1024 * 1024)  # 49 MB por envio ao Telegram
+MAX_DOWNLOAD_TOTAL_BYTES = 450 * 1024 * 1024  # 450 MB na nuvem; no PC auxiliar esse limite pode ser maior
 
 # Expressão regular para encontrar links em qualquer texto enviado
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
 
-# Cache leve em memória dos links recém-consultados (id_curto -> metadados)
+# Cache leve em memória dos links recém-consultados
 CACHE_LINKS: dict[str, dict] = {}
 MAX_ITENS_CACHE = 500
 
-# Faixas padronizadas de qualidade de vídeo (resolução menor lado -> rótulo do botão)
+# Estado da Central Híbrida (Nuvem <-> PC Residencial)
+FILA_TAREFAS_PC: asyncio.Queue | None = None
+FUTUROS_ANALISE: dict[str, asyncio.Future] = {}
+ULTIMO_SINAL_PC: float = 0.0
+WORKERS_CONECTADOS: int = 0
+
 FAIXAS_QUALIDADE = [
     (2160, "🔥 4K (2160p)"),
     (1440, "🔥 2K (1440p)"),
@@ -109,6 +118,15 @@ FAIXAS_QUALIDADE = [
     (720, "📺 720p HD"),
     (480, "📱 480p Médio"),
     (360, "⚡ 360p Leve"),
+]
+
+FAIXAS_PADRAO_FALLBACK = [
+    ("max", "🌟 Qualidade Máxima"),
+    ("2160", "🔥 4K (2160p)"),
+    ("1080", "🌟 1080p Full HD"),
+    ("720", "📺 720p HD"),
+    ("480", "📱 480p Médio"),
+    ("360", "⚡ 360p Leve"),
 ]
 
 NOMES_ESCOLHA = {
@@ -122,19 +140,29 @@ NOMES_ESCOLHA = {
     "mp3": "Áudio MP3 (320 kbps)",
 }
 
-# Referência global do Mutex do Windows
 _MUTEX_HANDLE = None
 
 
-def garantir_instancia_unica() -> bool:
-    """Evita que duas cópias do bot rodem ao mesmo tempo no Windows."""
+def pc_esta_online() -> bool:
+    """Indica se o PC auxiliar residencial está conectado à central da nuvem neste instante."""
+    return WORKERS_CONECTADOS > 0 or (
+        ULTIMO_SINAL_PC > 0 and (time.monotonic() - ULTIMO_SINAL_PC) < 40.0
+    )
+
+
+def eh_youtube(url: str) -> bool:
+    u = url.lower()
+    return any(d in u for d in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+
+def garantir_instancia_unica(nome_mutex: str = "Local\\TelegramVideoBot_Baixaki_Mutex") -> bool:
+    """Evita que duas cópias do mesmo processo rodem ao mesmo tempo no Windows."""
     global _MUTEX_HANDLE
     if os.name != "nt":
         return True
     kernel32 = ctypes.windll.kernel32
-    _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, "Local\\TelegramVideoBot_Baixaki_Mutex")
-    erro_ja_existe = 183  # ERROR_ALREADY_EXISTS
-    if kernel32.GetLastError() == erro_ja_existe:
+    _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, nome_mutex)
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return False
     return True
 
@@ -171,7 +199,6 @@ FFMPEG_PATH = localizar_ffmpeg()
 
 
 def salvar_link_cache(dados: dict) -> str:
-    """Guarda o link em memória e devolve um ID curto de 8 caracteres para caber no botão."""
     if len(CACHE_LINKS) >= MAX_ITENS_CACHE:
         chave_antiga = next(iter(CACHE_LINKS))
         CACHE_LINKS.pop(chave_antiga, None)
@@ -192,16 +219,11 @@ def formatar_duracao(segundos: float | int | None) -> str:
 
 
 def limpar_nome_arquivo(nome: str) -> str:
-    """Remove caracteres inválidos para nomes de arquivos."""
     limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", nome).strip(" .")
     return limpo[:120] or "midia"
 
 
 def _preparar_cookies_gravavel(pasta_destino: str | Path) -> str | None:
-    """
-    Localiza cookies em /etc/secrets/cookies.txt (Render Secret Files), variável COOKIES_TXT
-    ou arquivo local cookies.txt, copiando para pasta gravável (pois /etc/secrets é somente leitura).
-    """
     candidatos = [
         Path("/etc/secrets/cookies.txt"),
         ARQUIVO_COOKIES,
@@ -217,7 +239,7 @@ def _preparar_cookies_gravavel(pasta_destino: str | Path) -> str | None:
     return None
 
 
-def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR) -> dict:
+def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR, usar_cookies: bool = True) -> dict:
     runtimes_js: dict[str, dict] = {"deno": {}}
     if shutil.which("node") or shutil.which("nodejs"):
         runtimes_js["node"] = {}
@@ -234,26 +256,26 @@ def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR) -> dict:
     if FFMPEG_PATH:
         opcoes["ffmpeg_location"] = FFMPEG_PATH
 
-    caminho_cookies = _preparar_cookies_gravavel(pasta_cookies)
-    if caminho_cookies:
-        opcoes["cookiefile"] = caminho_cookies
+    if usar_cookies:
+        caminho_cookies = _preparar_cookies_gravavel(pasta_cookies)
+        if caminho_cookies:
+            opcoes["cookiefile"] = caminho_cookies
     return opcoes
 
 
-def _analisar_link_sync(url: str) -> dict:
+def _analisar_link_sync(url: str, usar_cookies: bool = True) -> dict:
     """Consulta título, duração e resoluções reais disponíveis sem baixar o vídeo ainda."""
-    opcoes = {**_opcoes_comuns_ydl(), "format": "bestvideo*+bestaudio/best"}
+    opcoes = {**_opcoes_comuns_ydl(usar_cookies=usar_cookies), "format": "bestvideo*+bestaudio/best"}
     with yt_dlp.YoutubeDL(opcoes) as ydl:
         info = ydl.extract_info(url, download=False)
 
     if info.get("_type") == "playlist" and info.get("entries"):
-        info = next(( item for item in info["entries"] if item ), info)
+        info = next((item for item in info["entries"] if item), info)
 
     titulo = info.get("title") or "Vídeo"
     autor = info.get("uploader") or info.get("channel") or ""
     duracao = info.get("duration")
 
-    # Descobre as resoluções disponíveis considerando vídeos horizontais (16:9) e verticais (9:16 Shorts/TikTok)
     resolucoes_encontradas: set[int] = set()
     for f in info.get("formats") or []:
         if f.get("vcodec") == "none":
@@ -269,18 +291,15 @@ def _analisar_link_sync(url: str) -> dict:
         if menor_lado >= 144:
             resolucoes_encontradas.add(menor_lado)
 
-    # Mapeia as resoluções reais encontradas para as faixas padrão (4K, 2K, 1080p, 720p, 480p, 360p)
     faixas_disponiveis: list[tuple[str, str]] = []
     if resolucoes_encontradas:
         maior_res = max(resolucoes_encontradas)
         for alvo, rotulo in FAIXAS_QUALIDADE:
-            # Inclui a faixa se existir resolução próxima ou superior que possa atender aquela escolha
             tem_proxima = any(abs(r - alvo) <= 140 for r in resolucoes_encontradas)
             if tem_proxima or (alvo in (1080, 720, 480, 360) and maior_res >= alvo):
                 if alvo <= maior_res + 80:
                     faixas_disponiveis.append((str(alvo), rotulo))
 
-    # Se o site tiver formato único (comum em alguns links diretos/redes sociais), exibe opções claras
     if len(faixas_disponiveis) <= 1:
         faixas_disponiveis = [
             ("max", "🌟 Qualidade Máxima (Original)"),
@@ -298,7 +317,6 @@ def _analisar_link_sync(url: str) -> dict:
 
 
 def _obter_duracao_ffmpeg(arquivo: Path) -> float | None:
-    """Descobre a duração exata de um arquivo de mídia usando o FFmpeg caso os metadados não informem."""
     if not FFMPEG_PATH:
         return None
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -337,7 +355,6 @@ def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> li
             f"O arquivo ficou com {tamanho / (1024 * 1024):.1f} MB (acima de 50 MB). Tente uma resolução menor!"
         )
 
-    # Miramos em ~38 MB médios por parte para absorver variações de bitrate sem estourar 49 MB
     alvo_bytes = 38 * 1024 * 1024
     num_partes = max(2, math.ceil(tamanho / alvo_bytes))
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -393,17 +410,21 @@ def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> li
     )
 
 
-def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list[Path], str, str, float | None]:
+def _baixar_midia_sync(
+    url: str,
+    pasta_destino: str,
+    escolha: str,
+    limite_bytes: int = MAX_DOWNLOAD_TOTAL_BYTES,
+    usar_cookies: bool = True,
+) -> tuple[list[Path], str, str, float | None]:
     """
-    Baixa o vídeo na qualidade escolhida ('max', '2160', '1440', '1080', '720', '480', '360')
-    ou extrai o áudio em MP3 320kbps ('mp3').
-    Retorna (lista_de_arquivos_prontos, titulo, autor, duracao).
+    Baixa o vídeo na qualidade escolhida ou extrai o áudio em MP3 320kbps.
     """
     opcoes = {
-        **_opcoes_comuns_ydl(pasta_destino),
+        **_opcoes_comuns_ydl(pasta_destino, usar_cookies=usar_cookies),
         "outtmpl": os.path.join(pasta_destino, "midia.%(ext)s"),
         "paths": {"temp": pasta_destino, "home": pasta_destino},
-        "max_filesize": MAX_DOWNLOAD_TOTAL_BYTES,
+        "max_filesize": limite_bytes,
     }
 
     if escolha == "mp3":
@@ -422,10 +443,8 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
         opcoes["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
 
         if escolha == "max":
-            # Prioriza a maior resolução disponível, preferindo H.264/M4A em caso de empate
             opcoes["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
         else:
-            # Prioriza exatamente a resolução escolhida pelo usuário (ex: res:1080, res:720)
             opcoes["format_sort"] = [f"res:{escolha}", "vcodec:h264", "acodec:m4a"]
 
     with yt_dlp.YoutubeDL(opcoes) as ydl:
@@ -438,7 +457,7 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
     autor = info.get("uploader") or info.get("channel") or ""
     duracao = info.get("duration")
 
-    arquivos = [p for p in Path(pasta_destino).iterdir() if p.is_file()]
+    arquivos = [p for p in Path(pasta_destino).iterdir() if p.is_file() and p.name != "cookies_runtime.txt"]
     if not arquivos:
         raise RuntimeError("Nenhum arquivo foi gerado pelo download.")
 
@@ -460,7 +479,6 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
 
 
 def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> InlineKeyboardMarkup:
-    """Organiza os botões de qualidade em grade limpa de 2 colunas + botão de MP3 + Cancelar."""
     linhas: list[list[InlineKeyboardButton]] = []
     linha_atual: list[InlineKeyboardButton] = []
 
@@ -475,7 +493,6 @@ def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> I
     if linha_atual:
         linhas.append(linha_atual)
 
-    # Botão dedicado de extração de MP3 em alta qualidade
     linhas.append(
         [
             InlineKeyboardButton(
@@ -495,21 +512,77 @@ def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> I
     return InlineKeyboardMarkup(linhas)
 
 
+async def delegar_analise_ao_pc(url: str) -> dict | None:
+    """Pede ao PC auxiliar residencial (se online) para consultar os formatos do link."""
+    if FILA_TAREFAS_PC is None or not pc_esta_online():
+        return None
+
+    job_id = secrets.token_hex(6)
+    loop = asyncio.get_running_loop()
+    futuro = loop.create_future()
+    FUTUROS_ANALISE[job_id] = futuro
+
+    try:
+        FILA_TAREFAS_PC.put_nowait({"id": job_id, "acao": "analisar", "url": url})
+        resultado = await asyncio.wait_for(futuro, timeout=18.0)
+        if resultado and resultado.get("ok") and resultado.get("dados"):
+            return resultado["dados"]
+    except Exception as e:
+        logger.warning("Análise via PC auxiliar não respondeu a tempo (%s).", e)
+    finally:
+        FUTUROS_ANALISE.pop(job_id, None)
+    return None
+
+
+def enfileirar_download_no_pc(
+    url: str,
+    escolha: str,
+    chat_id: int,
+    reply_to_message_id: int,
+    status_message_id: int,
+) -> bool:
+    """Coloca uma tarefa de download na fila para o PC auxiliar executar e enviar ao Telegram."""
+    if FILA_TAREFAS_PC is None:
+        return False
+    try:
+        FILA_TAREFAS_PC.put_nowait(
+            {
+                "id": secrets.token_hex(6),
+                "acao": "baixar",
+                "url": url,
+                "escolha": escolha,
+                "chat_id": chat_id,
+                "reply_to_message_id": reply_to_message_id,
+                "status_message_id": status_message_id,
+            }
+        )
+        return True
+    except asyncio.QueueFull:
+        return False
+
+
 async def comando_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Responde aos comandos /start e /ajuda."""
+    modo_txt = ""
+    if PORTA_CLOUD:
+        modo_txt = (
+            "\n🏠 *Turbo Residencial (PC):* Online ✅"
+            if pc_esta_online()
+            else "\n☁️ *Modo Nuvem 24h:* Online ✅ *(PC auxiliar desligado)*"
+        )
+
     texto = (
         "👋 *Olá! Bem-vindo ao Baixaki do Sam!*\n\n"
         "📌 *Como usar:*\n"
         "1️⃣ Copie o link de qualquer vídeo (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, etc.) e *cole aqui*.\n"
         "2️⃣ Escolha nos botões a *qualidade desejada* (até *1080p Full HD / 2K / 4K*) ou clique em *🎵 Extrair Áudio MP3*!\n\n"
         "⚡ *Atalho rápido para MP3:*\n"
-        "• Você também pode enviar `/mp3 SEU_LINK` ou `/audio SEU_LINK`."
+        "• Envie `/mp3 SEU_LINK` ou `/audio SEU_LINK`."
+        f"{modo_txt}"
     )
     await update.message.reply_text(texto, parse_mode="Markdown")
 
 
 async def comando_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Atalho direto /audio ou /mp3 <link>."""
     texto = " ".join(context.args) if context.args else ""
     match = URL_REGEX.search(texto)
     if not match:
@@ -530,7 +603,6 @@ async def comando_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Recebe o link enviado pelo usuário, consulta as qualidades disponíveis e exibe os botões."""
     if not update.message or not update.message.text:
         return
 
@@ -545,28 +617,39 @@ async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     url = match.group(0)
     msg_analise = await update.message.reply_text(
         "🔍 Consultando qualidades disponíveis...",
-        reply_to_message_id=update.message.message_id,
+        reply_parameters=ReplyParameters(
+            message_id=update.message.message_id,
+            allow_sending_without_reply=True,
+        ),
     )
 
-    try:
-        dados = await asyncio.to_thread(_analisar_link_sync, url)
-    except Exception:
-        logger.warning("Não foi possível pré-analisar formatos de %s; exibindo opções padrão.", url)
+    dados = None
+    if PORTA_CLOUD and eh_youtube(url) and pc_esta_online():
+        dados = await delegar_analise_ao_pc(url)
+
+    if not dados:
+        try:
+            dados = await asyncio.to_thread(_analisar_link_sync, url)
+        except Exception:
+            if PORTA_CLOUD and pc_esta_online():
+                dados = await delegar_analise_ao_pc(url)
+
+    if not dados:
+        logger.warning("Pré-análise indisponível para %s; exibindo opções completas padrão.", url)
         dados = {
             "url": url,
             "titulo": "Vídeo detectado",
             "autor": "",
             "duracao": None,
-            "faixas": [
-                ("max", "🌟 Qualidade Máxima"),
-                ("1080", "🌟 1080p Full HD"),
-                ("720", "📺 720p HD"),
-                ("480", "📱 480p Leve"),
-            ],
+            "faixas": FAIXAS_PADRAO_FALLBACK,
         }
 
+    # Garante tuplas [codigo, rotulo] mesmo quando serializado via JSON do PC auxiliar
+    faixas_norm = [(str(item[0]), str(item[1])) for item in dados.get("faixas", FAIXAS_PADRAO_FALLBACK)]
+    dados["faixas"] = faixas_norm
+
     id_curto = salvar_link_cache(dados)
-    teclado = montar_teclado_qualidades(id_curto, dados["faixas"])
+    teclado = montar_teclado_qualidades(id_curto, faixas_norm)
 
     detalhes = []
     if dados.get("autor"):
@@ -586,7 +669,6 @@ async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Processa o clique em um dos botões de qualidade ou MP3."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -606,7 +688,6 @@ async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     dados = CACHE_LINKS.get(id_curto)
     url = dados["url"] if dados else None
 
-    # Fallback inteligente: se o servidor tiver reiniciado, recupera o link direto da mensagem respondida!
     if not url and query.message and query.message.reply_to_message and query.message.reply_to_message.text:
         match = URL_REGEX.search(query.message.reply_to_message.text)
         if match:
@@ -633,9 +714,20 @@ async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str, escolha: str) -> None:
-    """Baixa na qualidade pedida, envia o vídeo (ou MP3) para o Telegram e apaga tudo da pasta temporária."""
     apenas_audio = escolha == "mp3"
     nome_q = NOMES_ESCOLHA.get(escolha, f"{escolha}p")
+
+    # No modo Nuvem: se for YouTube e o PC auxiliar estiver online, envia direto para o PC residencial!
+    if PORTA_CLOUD and eh_youtube(url) and pc_esta_online():
+        enfileirado = enfileirar_download_no_pc(
+            url=url,
+            escolha=escolha,
+            chat_id=chat.id,
+            reply_to_message_id=msg_referencia.message_id,
+            status_message_id=msg_status.message_id,
+        )
+        if enfileirado:
+            return
 
     try:
         with tempfile.TemporaryDirectory(prefix="tg_dl_", dir=TEMP_DIR) as pasta_temp:
@@ -646,9 +738,7 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
             total_partes = len(partes)
             for idx, arquivo in enumerate(partes, start=1):
                 sufixo_parte = f" (Parte {idx}/{total_partes})" if total_partes > 1 else ""
-                await msg_status.edit_text(
-                    f"📤 Enviando para o Telegram{sufixo_parte}..."
-                )
+                await msg_status.edit_text(f"📤 Enviando para o Telegram{sufixo_parte}...")
 
                 acao = ChatAction.UPLOAD_VOICE if apenas_audio else ChatAction.UPLOAD_VIDEO
                 await chat.send_action(action=acao)
@@ -678,11 +768,39 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
     except ValueError as erro_tamanho:
         await msg_status.edit_text(f"⚠️ {erro_tamanho}")
     except Exception as erro:
+        # Fallback Híbrido Automático: se a nuvem falhar por bloqueio de IP!
+        if PORTA_CLOUD:
+            if pc_esta_online():
+                logger.info("Download na nuvem falhou (%s); repassando para o PC auxiliar!", erro)
+                await msg_status.edit_text(f"🏠 Transferindo download ({nome_q}) para sua internet residencial...")
+                if enfileirar_download_no_pc(
+                    url=url,
+                    escolha=escolha,
+                    chat_id=chat.id,
+                    reply_to_message_id=msg_referencia.message_id,
+                    status_message_id=msg_status.message_id,
+                ):
+                    return
+            elif eh_youtube(url):
+                if enfileirar_download_no_pc(
+                    url=url,
+                    escolha=escolha,
+                    chat_id=chat.id,
+                    reply_to_message_id=msg_referencia.message_id,
+                    status_message_id=msg_status.message_id,
+                ):
+                    await msg_status.edit_text(
+                        f"☁️ *O YouTube bloqueou o IP da nuvem para este vídeo e seu PC está desligado no momento.*\n\n"
+                        f"📥 Deixei seu pedido salvo na fila (*{nome_q}*)! Assim que você ligar o PC, ele baixa e te envia aqui automaticamente!",
+                        parse_mode="Markdown",
+                    )
+                    return
+
         logger.exception("Erro ao baixar URL %s (escolha=%s)", url, escolha)
         detalhe = str(erro).splitlines()[-1][:250] if str(erro) else "Erro desconhecido"
         if "File is larger than max-filesize" in detalhe:
             await msg_status.edit_text(
-                "⚠️ Esse vídeo nessa resolução ultrapassa 450 MB. Envie o link novamente e escolha uma resolução menor (como 720p ou 480p)!"
+                "⚠️ Esse vídeo nessa resolução ultrapassa o limite do servidor. Escolha uma resolução menor (como 720p ou 480p)!"
             )
             return
         await msg_status.edit_text(
@@ -694,7 +812,6 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
 
 
 async def tratar_erro(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Evita poluir o log com tracebacks gigantes em oscilações normais de internet."""
     if isinstance(context.error, (NetworkError, TimedOut)):
         logger.warning("Oscilação temporária de rede com o Telegram: %s", context.error)
         return
@@ -712,23 +829,27 @@ def criar_aplicacao() -> Application:
 
 
 async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
-    """
-    Roda um servidor HTTP leve na porta exigida pela nuvem (/health -> 200 OK).
-    - Se houver URL pública HTTPS (Render, Koyeb, Railway), ativa Webhook oficial instantâneo.
-    - Caso contrário, mantém Long Polling + endpoint /health vivo.
-    """
+    global FILA_TAREFAS_PC, ULTIMO_SINAL_PC, WORKERS_CONECTADOS
     from aiohttp import web
 
+    FILA_TAREFAS_PC = asyncio.Queue(maxsize=200)
     app = criar_aplicacao()
-    segredo = hashlib.sha256((TOKEN or "").encode()).hexdigest()[:32]
+    segredo_tg = hashlib.sha256((TOKEN or "").encode()).hexdigest()[:32]
     caminho_webhook = "/telegram"
 
     async def healthcheck(_request: web.Request) -> web.Response:
         modo = "webhook" if url_webhook_base else "polling"
-        return web.json_response({"status": "online", "mode": modo})
+        return web.json_response(
+            {
+                "status": "online",
+                "mode": modo,
+                "hybrid_pc_online": pc_esta_online(),
+                "queued_jobs": FILA_TAREFAS_PC.qsize() if FILA_TAREFAS_PC else 0,
+            }
+        )
 
     async def receber_webhook(request: web.Request) -> web.Response:
-        if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != segredo:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != segredo_tg:
             return web.Response(status=403, text="Forbidden")
         dados = await request.json()
         update = Update.de_json(dados, app.bot)
@@ -736,9 +857,40 @@ async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
             await app.update_queue.put(update)
         return web.Response(status=200, text="OK")
 
+    async def worker_poll(request: web.Request) -> web.Response:
+        global ULTIMO_SINAL_PC, WORKERS_CONECTADOS
+        if request.headers.get("X-Worker-Secret", "") != WORKER_SECRET:
+            return web.Response(status=403, text="Forbidden")
+
+        ULTIMO_SINAL_PC = time.monotonic()
+        WORKERS_CONECTADOS += 1
+        try:
+            tarefa = await asyncio.wait_for(FILA_TAREFAS_PC.get(), timeout=25.0)
+            return web.json_response({"job": tarefa})
+        except asyncio.TimeoutError:
+            return web.json_response({"job": None})
+        finally:
+            WORKERS_CONECTADOS = max(0, WORKERS_CONECTADOS - 1)
+            ULTIMO_SINAL_PC = time.monotonic()
+
+    async def worker_result(request: web.Request) -> web.Response:
+        global ULTIMO_SINAL_PC
+        if request.headers.get("X-Worker-Secret", "") != WORKER_SECRET:
+            return web.Response(status=403, text="Forbidden")
+
+        ULTIMO_SINAL_PC = time.monotonic()
+        payload = await request.json()
+        job_id = payload.get("id")
+        futuro = FUTUROS_ANALISE.get(job_id) if job_id else None
+        if futuro and not futuro.done():
+            futuro.set_result(payload)
+        return web.json_response({"received": True})
+
     servidor = web.Application()
     servidor.router.add_get("/", healthcheck)
     servidor.router.add_get("/health", healthcheck)
+    servidor.router.add_get("/worker/poll", worker_poll)
+    servidor.router.add_post("/worker/result", worker_result)
     if url_webhook_base:
         servidor.router.add_post(caminho_webhook, receber_webhook)
 
@@ -746,7 +898,7 @@ async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=porta)
     await site.start()
-    logger.info("🌐 Servidor HTTP de saúde ativo na porta %d (/health)", porta)
+    logger.info("🌐 Central Híbrida ativa na porta %d (/health e /worker/poll)", porta)
 
     async with app:
         await app.start()
@@ -756,11 +908,11 @@ async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
             url_completa = f"{url_webhook_base.rstrip('/')}{caminho_webhook}"
             await app.bot.set_webhook(
                 url=url_completa,
-                secret_token=segredo,
+                secret_token=segredo_tg,
                 drop_pending_updates=False,
             )
             logger.info(
-                "✅ Bot ONLINE 24/7 via Webhook (%s) -> https://t.me/%s",
+                "✅ Bot Híbrido ONLINE 24/7 via Webhook (%s) -> https://t.me/%s",
                 url_completa,
                 info_bot.username,
             )
@@ -768,7 +920,7 @@ async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
             await app.bot.delete_webhook(drop_pending_updates=False)
             await app.updater.start_polling(drop_pending_updates=False, bootstrap_retries=-1)
             logger.info(
-                "✅ Bot ONLINE 24/7 via Polling na nuvem -> https://t.me/%s",
+                "✅ Bot Híbrido ONLINE 24/7 via Polling na nuvem -> https://t.me/%s",
                 info_bot.username,
             )
 
@@ -800,14 +952,16 @@ def main() -> None:
     tem_cookies = Path("/etc/secrets/cookies.txt").exists() or ARQUIVO_COOKIES.exists()
     logger.info("Pasta base: %s", BASE_DIR)
     logger.info("FFmpeg detectado em: %s", FFMPEG_PATH or "Não encontrado (modo básico)")
-    logger.info("Deno JS detectado em: %s | Cookies ativos: %s", shutil.which("deno") or "Não", "Sim" if tem_cookies else "Não")
+    logger.info(
+        "Deno JS detectado em: %s | Cookies ativos: %s",
+        shutil.which("deno") or "Não",
+        "Sim" if tem_cookies else "Não",
+    )
 
-    # Se a variável PORT estiver definida, estamos rodando em um container na nuvem!
     if PORTA_CLOUD:
         asyncio.run(rodar_na_nuvem(int(PORTA_CLOUD), WEBHOOK_URL))
         return
 
-    # Modo PC Local (Windows)
     while True:
         try:
             logger.info("Iniciando conexão local com o Telegram...")
