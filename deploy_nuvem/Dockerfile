@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Copia o binário oficial do Deno 2.x (exigido pelo yt-dlp para decodificar YouTube em 1080p/4K)
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
-# Instala FFmpeg (para juntar áudio/vídeo em MP4 e extrair MP3)
+# Instala FFmpeg (para juntar áudio/vídeo em MP4 e converter/taguear MP3)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     ca-certificates \
@@ -18,7 +18,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+COPY bot.py playlists.py ./
 
 # Cria usuário não-root por segurança e compatibilidade em qualquer nuvem
 RUN useradd -m -u 1000 botuser && chown -R botuser:botuser /app

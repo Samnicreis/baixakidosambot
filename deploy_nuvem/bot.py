@@ -45,6 +45,14 @@ from telegram.ext import (
 )
 import yt_dlp
 
+from playlists import (
+    _converter_para_mp3_com_tags,
+    extrair_dados_spotify_sync,
+    extrair_playlist_youtube_sync,
+    identificar_tipo_link,
+    processar_colecao_audio,
+)
+
 # Carrega variáveis do arquivo .env (se existir localmente; na nuvem vêm do painel)
 load_dotenv(BASE_DIR / ".env")
 
@@ -96,7 +104,7 @@ logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 # Limites de tamanho
 MAX_TELEGRAM_BYTES = int(49.0 * 1024 * 1024)  # 49 MB por envio ao Telegram
-MAX_DOWNLOAD_TOTAL_BYTES = 450 * 1024 * 1024  # 450 MB na nuvem; no PC auxiliar esse limite pode ser maior
+MAX_DOWNLOAD_TOTAL_BYTES = 450 * 1024 * 1024  # 450 MB na nuvem; no PC auxiliar esse limite é maior
 
 # Expressão regular para encontrar links em qualquer texto enviado
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
@@ -138,6 +146,9 @@ NOMES_ESCOLHA = {
     "480": "480p",
     "360": "360p",
     "mp3": "Áudio MP3 (320 kbps)",
+    "pl_mp3": "Playlist Completa em MP3",
+    "pl_zip": "Playlist Completa em .ZIP",
+    "sp_track": "Música Spotify em MP3 (320 kbps)",
 }
 
 _MUTEX_HANDLE = None
@@ -152,29 +163,27 @@ def pc_esta_online() -> bool:
 
 def eh_youtube(url: str) -> bool:
     u = url.lower()
-    return any(d in u for d in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+    return any(d in u for d in ("youtube.com", "youtu.be", "youtube-nocookie.com", "music.youtube.com"))
 
 
 def garantir_instancia_unica(nome_mutex: str = "Local\\TelegramVideoBot_Baixaki_Mutex") -> bool:
-    """Evita que duas cópias do mesmo processo rodem ao mesmo tempo no Windows."""
     global _MUTEX_HANDLE
     if os.name != "nt":
         return True
     kernel32 = ctypes.windll.kernel32
     _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, nome_mutex)
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if kernel32.GetLastError() == 183:
         return False
     return True
 
 
 def limpar_temp_antigo() -> None:
-    """Remove pastas temporárias antigas caso o processo tenha reiniciado no meio de um download."""
-    for item in TEMP_DIR.glob("tg_dl_*"):
-        shutil.rmtree(item, ignore_errors=True)
+    for padrao in ("tg_dl_*", "tg_pl_*"):
+        for item in TEMP_DIR.glob(padrao):
+            shutil.rmtree(item, ignore_errors=True)
 
 
 def localizar_ffmpeg() -> str | None:
-    """Encontra o executável do FFmpeg no sistema (Linux/Docker/Windows) ou no .venv."""
     ffmpeg_venv = BASE_DIR / ".venv" / "Scripts" / "ffmpeg.exe"
     if ffmpeg_venv.exists():
         return str(ffmpeg_venv)
@@ -264,7 +273,6 @@ def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR, usar_cookies: bool 
 
 
 def _analisar_link_sync(url: str, usar_cookies: bool = True) -> dict:
-    """Consulta título, duração e resoluções reais disponíveis sem baixar o vídeo ainda."""
     opcoes = {**_opcoes_comuns_ydl(usar_cookies=usar_cookies), "format": "bestvideo*+bestaudio/best"}
     with yt_dlp.YoutubeDL(opcoes) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -336,10 +344,6 @@ def _obter_duracao_ffmpeg(arquivo: Path) -> float | None:
 
 
 def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> list[Path]:
-    """
-    Se um vídeo em 1080p/2K/4K passar do limite de 50 MB do Telegram, fatia em partes menores
-    usando '-c copy' (0% perda de qualidade e leva ~1 segundo).
-    """
     tamanho = arquivo.stat().st_size
     if tamanho <= MAX_TELEGRAM_BYTES:
         return [arquivo]
@@ -417,9 +421,6 @@ def _baixar_midia_sync(
     limite_bytes: int = MAX_DOWNLOAD_TOTAL_BYTES,
     usar_cookies: bool = True,
 ) -> tuple[list[Path], str, str, float | None]:
-    """
-    Baixa o vídeo na qualidade escolhida ou extrai o áudio em MP3 320kbps.
-    """
     opcoes = {
         **_opcoes_comuns_ydl(pasta_destino, usar_cookies=usar_cookies),
         "outtmpl": os.path.join(pasta_destino, "midia.%(ext)s"),
@@ -429,14 +430,6 @@ def _baixar_midia_sync(
 
     if escolha == "mp3":
         opcoes["format"] = "bestaudio/best"
-        if FFMPEG_PATH:
-            opcoes["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }
-            ]
     else:
         opcoes["format"] = "bestvideo*+bestaudio/best"
         opcoes["merge_output_format"] = "mp4"
@@ -461,9 +454,20 @@ def _baixar_midia_sync(
     if not arquivos:
         raise RuntimeError("Nenhum arquivo foi gerado pelo download.")
 
+    bruto = max(arquivos, key=lambda p: p.stat().st_size)
+
     if escolha == "mp3":
-        arquivos_mp3 = [p for p in arquivos if p.suffix.lower() == ".mp3"]
-        arquivo_principal = max(arquivos_mp3 or arquivos, key=lambda p: p.stat().st_size)
+        saida_mp3 = Path(pasta_destino) / f"{limpar_nome_arquivo(titulo)}.mp3"
+        arquivo_principal = _converter_para_mp3_com_tags(
+            arquivo_entrada=bruto,
+            arquivo_mp3_saida=saida_mp3,
+            titulo=titulo,
+            artista=autor,
+            numero_faixa=None,
+            capa_bytes=None,
+            ffmpeg_path=FFMPEG_PATH,
+            qualidade_kbps="320",
+        )
     else:
         arquivos_video = [p for p in arquivos if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
         arquivo_principal = max(arquivos_video or arquivos, key=lambda p: p.stat().st_size)
@@ -478,7 +482,11 @@ def _baixar_midia_sync(
     return partes, titulo, autor, duracao
 
 
-def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+def montar_teclado_qualidades(
+    id_curto: str,
+    faixas: list[tuple[str, str]],
+    tem_playlist_extra: bool = False,
+) -> InlineKeyboardMarkup:
     linhas: list[list[InlineKeyboardButton]] = []
     linha_atual: list[InlineKeyboardButton] = []
 
@@ -501,6 +509,21 @@ def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> I
             )
         ]
     )
+
+    if tem_playlist_extra:
+        linhas.append(
+            [
+                InlineKeyboardButton(
+                    text="🎶 Playlist toda: MP3 no chat",
+                    callback_data=f"dl|pl_mp3|{id_curto}",
+                ),
+                InlineKeyboardButton(
+                    text="📦 Playlist toda: .ZIP",
+                    callback_data=f"dl|pl_zip|{id_curto}",
+                ),
+            ]
+        )
+
     linhas.append(
         [
             InlineKeyboardButton(
@@ -512,8 +535,52 @@ def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> I
     return InlineKeyboardMarkup(linhas)
 
 
-async def delegar_analise_ao_pc(url: str) -> dict | None:
-    """Pede ao PC auxiliar residencial (se online) para consultar os formatos do link."""
+def montar_teclado_playlist(id_curto: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    text="🎵 Baixar todas em MP3 no chat (separadas)",
+                    callback_data=f"dl|pl_mp3|{id_curto}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📦 Baixar todas juntas em .ZIP",
+                    callback_data=f"dl|pl_zip|{id_curto}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Cancelar",
+                    callback_data=f"dl|cancelar|{id_curto}",
+                )
+            ],
+        ]
+    )
+
+
+def montar_teclado_faixa_spotify(id_curto: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    text="🎵 Baixar Música em MP3 (320 kbps + Capa)",
+                    callback_data=f"dl|sp_track|{id_curto}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Cancelar",
+                    callback_data=f"dl|cancelar|{id_curto}",
+                )
+            ],
+        ]
+    )
+
+
+async def delegar_analise_ao_pc(url: str, acao: str = "analisar") -> dict | None:
+    """Pede ao PC auxiliar residencial (se online) para consultar metadados de vídeo ou playlist."""
     if FILA_TAREFAS_PC is None or not pc_esta_online():
         return None
 
@@ -523,39 +590,22 @@ async def delegar_analise_ao_pc(url: str) -> dict | None:
     FUTUROS_ANALISE[job_id] = futuro
 
     try:
-        FILA_TAREFAS_PC.put_nowait({"id": job_id, "acao": "analisar", "url": url})
-        resultado = await asyncio.wait_for(futuro, timeout=18.0)
+        FILA_TAREFAS_PC.put_nowait({"id": job_id, "acao": acao, "url": url})
+        resultado = await asyncio.wait_for(futuro, timeout=20.0)
         if resultado and resultado.get("ok") and resultado.get("dados"):
             return resultado["dados"]
     except Exception as e:
-        logger.warning("Análise via PC auxiliar não respondeu a tempo (%s).", e)
+        logger.warning("Análise (%s) via PC auxiliar não respondeu a tempo (%s).", acao, e)
     finally:
         FUTUROS_ANALISE.pop(job_id, None)
     return None
 
 
-def enfileirar_download_no_pc(
-    url: str,
-    escolha: str,
-    chat_id: int,
-    reply_to_message_id: int,
-    status_message_id: int,
-) -> bool:
-    """Coloca uma tarefa de download na fila para o PC auxiliar executar e enviar ao Telegram."""
+def enfileirar_job_no_pc(job_payload: dict) -> bool:
     if FILA_TAREFAS_PC is None:
         return False
     try:
-        FILA_TAREFAS_PC.put_nowait(
-            {
-                "id": secrets.token_hex(6),
-                "acao": "baixar",
-                "url": url,
-                "escolha": escolha,
-                "chat_id": chat_id,
-                "reply_to_message_id": reply_to_message_id,
-                "status_message_id": status_message_id,
-            }
-        )
+        FILA_TAREFAS_PC.put_nowait({"id": secrets.token_hex(6), **job_payload})
         return True
     except asyncio.QueueFull:
         return False
@@ -572,11 +622,13 @@ async def comando_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     texto = (
         "👋 *Olá! Bem-vindo ao Baixaki do Sam!*\n\n"
-        "📌 *Como usar:*\n"
-        "1️⃣ Copie o link de qualquer vídeo (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, etc.) e *cole aqui*.\n"
-        "2️⃣ Escolha nos botões a *qualidade desejada* (até *1080p Full HD / 2K / 4K*) ou clique em *🎵 Extrair Áudio MP3*!\n\n"
-        "⚡ *Atalho rápido para MP3:*\n"
-        "• Envie `/mp3 SEU_LINK` ou `/audio SEU_LINK`."
+        "📌 *O que eu baixo para você:*\n"
+        "🎬 *Vídeos (YouTube, TikTok, Instagram, X, Reddit, etc.):*\n"
+        "• Cole o link e escolha até *4K / 2K / 1080p Full HD* ou *🎵 MP3*!\n\n"
+        "🎶 *Playlists e Álbuns (YouTube e Spotify):*\n"
+        "• Cole o link da playlist do *Spotify* ou *YouTube* e escolha:\n"
+        "  — *🎵 Todas em MP3 separadas no chat*\n"
+        "  — *📦 Todas juntas em um arquivo .ZIP*"
         f"{modo_txt}"
     )
     await update.message.reply_text(texto, parse_mode="Markdown")
@@ -609,33 +661,103 @@ async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     match = URL_REGEX.search(update.message.text)
     if not match:
         await update.message.reply_text(
-            "🔗 Me envie o link de um vídeo (começando com `http://` ou `https://`) para escolher a qualidade ou baixar MP3!",
+            "🔗 Me envie o link de um vídeo ou de uma playlist (YouTube / Spotify)!",
             parse_mode="Markdown",
         )
         return
 
     url = match.group(0)
+    tipo_link, playlist_url_extra = identificar_tipo_link(url)
+
     msg_analise = await update.message.reply_text(
-        "🔍 Consultando qualidades disponíveis...",
+        "🔍 Analisando link...",
         reply_parameters=ReplyParameters(
             message_id=update.message.message_id,
             allow_sending_without_reply=True,
         ),
     )
 
+    # 1) Links do Spotify (Playlist, Álbum ou Música única)
+    if tipo_link == "spotify":
+        try:
+            dados_sp = await asyncio.to_thread(extrair_dados_spotify_sync, url)
+            dados_sp["url"] = url
+            id_curto = salvar_link_cache(dados_sp)
+
+            if dados_sp.get("eh_colecao"):
+                total_f = dados_sp.get("total_faixas") or len(dados_sp.get("faixas_audio") or [])
+                autor_txt = f"\n👤 {dados_sp['autor']}" if dados_sp.get("autor") else ""
+                texto_pl = (
+                    f"🎶 Playlist/Álbum Spotify: {dados_sp['titulo'][:180]}"
+                    f"{autor_txt}  •  🎵 {total_f} músicas\n\n"
+                    "👇 Como você quer receber todas as músicas em MP3?"
+                )
+                await msg_analise.edit_text(texto_pl, reply_markup=montar_teclado_playlist(id_curto))
+            else:
+                dur_str = formatar_duracao(dados_sp.get("duracao"))
+                det = f"\n⏱️ {dur_str}" if dur_str else ""
+                texto_tr = (
+                    f"🎵 Música Spotify: {dados_sp['titulo'][:180]}"
+                    f"{det}\n\n"
+                    "👇 Clique para converter e baixar em MP3 com capa oficial:"
+                )
+                await msg_analise.edit_text(texto_tr, reply_markup=montar_teclado_faixa_spotify(id_curto))
+            return
+        except Exception as erro_sp:
+            logger.exception("Erro ao ler link do Spotify %s", url)
+            await msg_analise.edit_text(f"❌ Não consegui ler esse link do Spotify ({erro_sp}). Verifique se a playlist é pública!")
+            return
+
+    # 2) Playlist direta do YouTube / YouTube Music
+    if tipo_link == "yt_playlist":
+        pl_url = playlist_url_extra or url
+        dados_pl = None
+        if PORTA_CLOUD and pc_esta_online():
+            dados_pl = await delegar_analise_ao_pc(pl_url, acao="analisar_playlist")
+
+        if not dados_pl:
+            try:
+                dados_pl = await asyncio.to_thread(
+                    extrair_playlist_youtube_sync, pl_url, _opcoes_comuns_ydl()
+                )
+            except Exception as e:
+                logger.warning("Pré-leitura da playlist YouTube indisponível na nuvem (%s).", e)
+                dados_pl = {
+                    "origem": "YouTube",
+                    "eh_colecao": True,
+                    "titulo": "Playlist do YouTube",
+                    "autor": "",
+                    "faixas_audio": [],
+                }
+
+        dados_pl["url"] = pl_url
+        dados_pl["playlist_url"] = pl_url
+        id_curto = salvar_link_cache(dados_pl)
+
+        qtd = dados_pl.get("total_faixas") or len(dados_pl.get("faixas_audio") or [])
+        qtd_str = f"  •  🎵 {qtd} músicas" if qtd else ""
+        autor_txt = f"\n👤 {dados_pl['autor']}" if dados_pl.get("autor") else ""
+        texto_pl = (
+            f"🎶 Playlist YouTube: {dados_pl['titulo'][:180]}"
+            f"{autor_txt}{qtd_str}\n\n"
+            "👇 Como você quer baixar todas as músicas em MP3?"
+        )
+        await msg_analise.edit_text(texto_pl, reply_markup=montar_teclado_playlist(id_curto))
+        return
+
+    # 3) Vídeo comum (ou vídeo do YouTube que também possui &list=PL...)
     dados = None
     if PORTA_CLOUD and eh_youtube(url) and pc_esta_online():
-        dados = await delegar_analise_ao_pc(url)
+        dados = await delegar_analise_ao_pc(url, acao="analisar")
 
     if not dados:
         try:
             dados = await asyncio.to_thread(_analisar_link_sync, url)
         except Exception:
             if PORTA_CLOUD and pc_esta_online():
-                dados = await delegar_analise_ao_pc(url)
+                dados = await delegar_analise_ao_pc(url, acao="analisar")
 
     if not dados:
-        logger.warning("Pré-análise indisponível para %s; exibindo opções completas padrão.", url)
         dados = {
             "url": url,
             "titulo": "Vídeo detectado",
@@ -644,12 +766,18 @@ async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "faixas": FAIXAS_PADRAO_FALLBACK,
         }
 
-    # Garante tuplas [codigo, rotulo] mesmo quando serializado via JSON do PC auxiliar
+    if playlist_url_extra:
+        dados["playlist_url"] = playlist_url_extra
+
     faixas_norm = [(str(item[0]), str(item[1])) for item in dados.get("faixas", FAIXAS_PADRAO_FALLBACK)]
     dados["faixas"] = faixas_norm
 
     id_curto = salvar_link_cache(dados)
-    teclado = montar_teclado_qualidades(id_curto, faixas_norm)
+    teclado = montar_teclado_qualidades(
+        id_curto,
+        faixas_norm,
+        tem_playlist_extra=bool(playlist_url_extra),
+    )
 
     detalhes = []
     if dados.get("autor"):
@@ -686,7 +814,7 @@ async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     dados = CACHE_LINKS.get(id_curto)
-    url = dados["url"] if dados else None
+    url = dados.get("url") if dados else None
 
     if not url and query.message and query.message.reply_to_message and query.message.reply_to_message.text:
         match = URL_REGEX.search(query.message.reply_to_message.text)
@@ -697,13 +825,36 @@ async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.edit_message_text("⚠️ Este menu expirou. Envie o link novamente!")
         return
 
+    msg_referencia = query.message.reply_to_message or query.message
+
+    # Fluxo de Playlists (MP3 separadas ou .ZIP) e Músicas do Spotify
+    if escolha in ("pl_mp3", "pl_zip", "sp_track"):
+        url_alvo = (dados or {}).get("playlist_url") or url
+        if escolha == "pl_mp3":
+            await query.edit_message_text("🎶 Preparando download de todas as músicas em MP3 no chat...")
+        elif escolha == "pl_zip":
+            await query.edit_message_text("📦 Preparando download e compactação da playlist em .ZIP...")
+        else:
+            await query.edit_message_text("🎵 Convertendo música do Spotify para MP3 (320 kbps)...")
+
+        await executar_colecao_hibrida(
+            bot=context.bot,
+            chat=query.message.chat,
+            msg_referencia=msg_referencia,
+            msg_status=query.message,
+            modo=escolha,
+            url_alvo=url_alvo,
+            dados_colecao=dados if dados and dados.get("faixas_audio") else None,
+        )
+        return
+
+    # Fluxo de Vídeo único / MP3 único
     nome_q = NOMES_ESCOLHA.get(escolha, f"{escolha}p")
     titulo_previo = f"\n🎬 {dados['titulo'][:120]}" if dados and dados.get("titulo") else ""
     icone = "🎵 Extraindo" if escolha == "mp3" else "⬇️ Baixando em"
 
     await query.edit_message_text(f"{icone} {nome_q}...{titulo_previo}")
 
-    msg_referencia = query.message.reply_to_message or query.message
     await executar_download_e_enviar(
         chat=query.message.chat,
         msg_referencia=msg_referencia,
@@ -713,20 +864,102 @@ async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+async def executar_colecao_hibrida(
+    bot,
+    chat,
+    msg_referencia,
+    msg_status,
+    modo: str,
+    url_alvo: str,
+    dados_colecao: dict | None,
+) -> None:
+    """Roteia o download de playlists/Spotify para o PC residencial (quando online) ou enfileira."""
+    nome_modo = NOMES_ESCOLHA.get(modo, modo)
+
+    if PORTA_CLOUD:
+        if pc_esta_online():
+            if enfileirar_job_no_pc(
+                {
+                    "acao": "baixar_colecao",
+                    "modo": modo,
+                    "url": url_alvo,
+                    "dados_colecao": dados_colecao,
+                    "chat_id": chat.id,
+                    "reply_to_message_id": msg_referencia.message_id,
+                    "status_message_id": msg_status.message_id,
+                }
+            ):
+                return
+
+        # Se o PC estiver desligado, tenta na nuvem; se o YouTube bloquear o IP da nuvem, guarda na fila!
+        try:
+            await processar_colecao_audio(
+                bot=bot,
+                chat_id=chat.id,
+                reply_id=msg_referencia.message_id,
+                status_id=msg_status.message_id,
+                modo=modo,
+                url_original=url_alvo,
+                dados_colecao=dados_colecao,
+                temp_dir=TEMP_DIR,
+                opcoes_base=_opcoes_comuns_ydl(),
+                ffmpeg_path=FFMPEG_PATH,
+            )
+            return
+        except Exception as erro_nuvem:
+            logger.warning("Playlist falhou na nuvem (%s); enfileirando para o PC auxiliar.", erro_nuvem)
+            if enfileirar_job_no_pc(
+                {
+                    "acao": "baixar_colecao",
+                    "modo": modo,
+                    "url": url_alvo,
+                    "dados_colecao": dados_colecao,
+                    "chat_id": chat.id,
+                    "reply_to_message_id": msg_referencia.message_id,
+                    "status_message_id": msg_status.message_id,
+                }
+            ):
+                await msg_status.edit_text(
+                    f"☁️ *Seu PC auxiliar está desligado e o YouTube bloqueou o IP da nuvem.*\n\n"
+                    f"📥 Deixei sua *{nome_modo}* salva na fila — assim que você ligar o PC, ele converte todas as músicas e te envia aqui automaticamente!",
+                    parse_mode="Markdown",
+                )
+                return
+
+    # Execução local direta
+    try:
+        await processar_colecao_audio(
+            bot=bot,
+            chat_id=chat.id,
+            reply_id=msg_referencia.message_id,
+            status_id=msg_status.message_id,
+            modo=modo,
+            url_original=url_alvo,
+            dados_colecao=dados_colecao,
+            temp_dir=TEMP_DIR,
+            opcoes_base=_opcoes_comuns_ydl(usar_cookies=False),
+            ffmpeg_path=FFMPEG_PATH,
+        )
+    except Exception as erro:
+        logger.exception("Erro ao processar coleção %s", url_alvo)
+        await msg_status.edit_text(f"❌ Erro ao baixar playlist: {str(erro)[:250]}")
+
+
 async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str, escolha: str) -> None:
     apenas_audio = escolha == "mp3"
     nome_q = NOMES_ESCOLHA.get(escolha, f"{escolha}p")
 
-    # No modo Nuvem: se for YouTube e o PC auxiliar estiver online, envia direto para o PC residencial!
     if PORTA_CLOUD and eh_youtube(url) and pc_esta_online():
-        enfileirado = enfileirar_download_no_pc(
-            url=url,
-            escolha=escolha,
-            chat_id=chat.id,
-            reply_to_message_id=msg_referencia.message_id,
-            status_message_id=msg_status.message_id,
-        )
-        if enfileirado:
+        if enfileirar_job_no_pc(
+            {
+                "acao": "baixar",
+                "url": url,
+                "escolha": escolha,
+                "chat_id": chat.id,
+                "reply_to_message_id": msg_referencia.message_id,
+                "status_message_id": msg_status.message_id,
+            }
+        ):
             return
 
     try:
@@ -768,26 +1001,31 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
     except ValueError as erro_tamanho:
         await msg_status.edit_text(f"⚠️ {erro_tamanho}")
     except Exception as erro:
-        # Fallback Híbrido Automático: se a nuvem falhar por bloqueio de IP!
         if PORTA_CLOUD:
             if pc_esta_online():
                 logger.info("Download na nuvem falhou (%s); repassando para o PC auxiliar!", erro)
                 await msg_status.edit_text(f"🏠 Transferindo download ({nome_q}) para sua internet residencial...")
-                if enfileirar_download_no_pc(
-                    url=url,
-                    escolha=escolha,
-                    chat_id=chat.id,
-                    reply_to_message_id=msg_referencia.message_id,
-                    status_message_id=msg_status.message_id,
+                if enfileirar_job_no_pc(
+                    {
+                        "acao": "baixar",
+                        "url": url,
+                        "escolha": escolha,
+                        "chat_id": chat.id,
+                        "reply_to_message_id": msg_referencia.message_id,
+                        "status_message_id": msg_status.message_id,
+                    }
                 ):
                     return
             elif eh_youtube(url):
-                if enfileirar_download_no_pc(
-                    url=url,
-                    escolha=escolha,
-                    chat_id=chat.id,
-                    reply_to_message_id=msg_referencia.message_id,
-                    status_message_id=msg_status.message_id,
+                if enfileirar_job_no_pc(
+                    {
+                        "acao": "baixar",
+                        "url": url,
+                        "escolha": escolha,
+                        "chat_id": chat.id,
+                        "reply_to_message_id": msg_referencia.message_id,
+                        "status_message_id": msg_status.message_id,
+                    }
                 ):
                     await msg_status.edit_text(
                         f"☁️ *O YouTube bloqueou o IP da nuvem para este vídeo e seu PC está desligado no momento.*\n\n"
