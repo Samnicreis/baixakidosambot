@@ -1,0 +1,793 @@
+import asyncio
+import ctypes
+import hashlib
+import logging
+from logging.handlers import RotatingFileHandler
+import math
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# Diretório base do projeto
+BASE_DIR = Path(__file__).resolve().parent
+TEMP_DIR = BASE_DIR / "temp"
+CACHE_DIR = BASE_DIR / "cache"
+LOGS_DIR = BASE_DIR / "logs"
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+
+# Garante pastas temporárias e cache isolados
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+os.environ["TEMP"] = str(TEMP_DIR)
+os.environ["TMP"] = str(TEMP_DIR)
+tempfile.tempdir = str(TEMP_DIR)
+
+from dotenv import load_dotenv
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
+from telegram.error import NetworkError, TimedOut
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+import yt_dlp
+
+# Carrega variáveis do arquivo .env (se existir localmente; na nuvem vêm do painel)
+load_dotenv(BASE_DIR / ".env")
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+SALVAR_COPIA_LOCAL = os.getenv("SALVAR_COPIA_LOCAL", "false").strip().lower() in ("true", "1", "sim", "yes")
+if SALVAR_COPIA_LOCAL:
+    DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Detecta automaticamente variáveis de ambiente de provedores Cloud (Render, Koyeb, Railway, etc.)
+PORTA_CLOUD = os.getenv("PORT")
+KOYEB_DOMAIN = os.getenv("KOYEB_PUBLIC_DOMAIN")
+RAILWAY_DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN")
+WEBHOOK_URL = (
+    os.getenv("WEBHOOK_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or (f"https://{KOYEB_DOMAIN}" if KOYEB_DOMAIN else None)
+    or (f"https://{RAILWAY_DOMAIN}" if RAILWAY_DOMAIN else None)
+)
+
+# Suporte opcional a cookies (útil caso algum site exija sessão em IP de nuvem)
+COOKIES_TXT_CONTEUDO = os.getenv("COOKIES_TXT", "").strip()
+ARQUIVO_COOKIES = BASE_DIR / "cookies.txt"
+if COOKIES_TXT_CONTEUDO:
+    ARQUIVO_COOKIES.write_text(COOKIES_TXT_CONTEUDO, encoding="utf-8")
+
+# Configuração de logs rotativos (máx ~4 MB no total)
+handlers_log: list[logging.Handler] = [
+    RotatingFileHandler(
+        LOGS_DIR / "bot.log",
+        maxBytes=2 * 1024 * 1024,
+        backupCount=1,
+        encoding="utf-8",
+    )
+]
+if sys.stderr is not None:
+    handlers_log.append(logging.StreamHandler())
+
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+    handlers=handlers_log,
+)
+logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+# Limites de tamanho
+MAX_TELEGRAM_BYTES = int(49.0 * 1024 * 1024)  # 49 MB por arquivo enviado ao Telegram
+MAX_DOWNLOAD_TOTAL_BYTES = 450 * 1024 * 1024  # Limite seguro de 450 MB para não estourar disco de container grátis
+
+# Expressão regular para encontrar links em qualquer texto enviado
+URL_REGEX = re.compile(r"https?://[^\s<>\"']+")
+
+# Cache leve em memória dos links recém-consultados (id_curto -> metadados)
+CACHE_LINKS: dict[str, dict] = {}
+MAX_ITENS_CACHE = 500
+
+# Faixas padronizadas de qualidade de vídeo (resolução menor lado -> rótulo do botão)
+FAIXAS_QUALIDADE = [
+    (2160, "🔥 4K (2160p)"),
+    (1440, "🔥 2K (1440p)"),
+    (1080, "🌟 1080p Full HD"),
+    (720, "📺 720p HD"),
+    (480, "📱 480p Médio"),
+    (360, "⚡ 360p Leve"),
+]
+
+NOMES_ESCOLHA = {
+    "max": "Máxima Qualidade",
+    "2160": "4K (2160p)",
+    "1440": "2K (1440p)",
+    "1080": "1080p Full HD",
+    "720": "720p HD",
+    "480": "480p",
+    "360": "360p",
+    "mp3": "Áudio MP3 (320 kbps)",
+}
+
+# Referência global do Mutex do Windows
+_MUTEX_HANDLE = None
+
+
+def garantir_instancia_unica() -> bool:
+    """Evita que duas cópias do bot rodem ao mesmo tempo no Windows."""
+    global _MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, "Local\\TelegramVideoBot_Baixaki_Mutex")
+    erro_ja_existe = 183  # ERROR_ALREADY_EXISTS
+    if kernel32.GetLastError() == erro_ja_existe:
+        return False
+    return True
+
+
+def limpar_temp_antigo() -> None:
+    """Remove pastas temporárias antigas caso o processo tenha reiniciado no meio de um download."""
+    for item in TEMP_DIR.glob("tg_dl_*"):
+        shutil.rmtree(item, ignore_errors=True)
+
+
+def localizar_ffmpeg() -> str | None:
+    """Encontra o executável do FFmpeg no sistema (Linux/Docker/Windows) ou no .venv."""
+    ffmpeg_venv = BASE_DIR / ".venv" / "Scripts" / "ffmpeg.exe"
+    if ffmpeg_venv.exists():
+        return str(ffmpeg_venv)
+
+    ffmpeg_sistema = shutil.which("ffmpeg")
+    if ffmpeg_sistema:
+        return ffmpeg_sistema
+
+    try:
+        import imageio_ffmpeg
+
+        origem = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        if ffmpeg_venv.parent.exists():
+            shutil.copy2(origem, ffmpeg_venv)
+            return str(ffmpeg_venv)
+        return str(origem)
+    except Exception:
+        return None
+
+
+FFMPEG_PATH = localizar_ffmpeg()
+
+
+def salvar_link_cache(dados: dict) -> str:
+    """Guarda o link em memória e devolve um ID curto de 8 caracteres para caber no botão."""
+    if len(CACHE_LINKS) >= MAX_ITENS_CACHE:
+        chave_antiga = next(iter(CACHE_LINKS))
+        CACHE_LINKS.pop(chave_antiga, None)
+    id_curto = secrets.token_hex(4)
+    CACHE_LINKS[id_curto] = dados
+    return id_curto
+
+
+def formatar_duracao(segundos: float | int | None) -> str:
+    if not segundos:
+        return ""
+    total = int(segundos)
+    horas, resto = divmod(total, 3600)
+    minutos, segs = divmod(resto, 60)
+    if horas > 0:
+        return f"{horas:02d}:{minutos:02d}:{segs:02d}"
+    return f"{minutos:02d}:{segs:02d}"
+
+
+def limpar_nome_arquivo(nome: str) -> str:
+    """Remove caracteres inválidos para nomes de arquivos."""
+    limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", nome).strip(" .")
+    return limpo[:120] or "midia"
+
+
+def _opcoes_comuns_ydl() -> dict:
+    opcoes: dict = {
+        "cachedir": str(CACHE_DIR),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "geo_bypass": True,
+    }
+    if FFMPEG_PATH:
+        opcoes["ffmpeg_location"] = FFMPEG_PATH
+    if ARQUIVO_COOKIES.exists() and ARQUIVO_COOKIES.stat().st_size > 0:
+        opcoes["cookiefile"] = str(ARQUIVO_COOKIES)
+    return opcoes
+
+
+def _analisar_link_sync(url: str) -> dict:
+    """Consulta título, duração e resoluções reais disponíveis sem baixar o vídeo ainda."""
+    opcoes = _opcoes_comuns_ydl()
+    with yt_dlp.YoutubeDL(opcoes) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((item for item in info["entries"] if item), info)
+
+    titulo = info.get("title") or "Vídeo"
+    autor = info.get("uploader") or info.get("channel") or ""
+    duracao = info.get("duration")
+
+    # Descobre as resoluções disponíveis considerando vídeos horizontais (16:9) e verticais (9:16 Shorts/TikTok)
+    resolucoes_encontradas: set[int] = set()
+    for f in info.get("formats") or []:
+        if f.get("vcodec") == "none":
+            continue
+        largura = f.get("width")
+        altura = f.get("height")
+        if largura and altura:
+            menor_lado = min(int(largura), int(altura))
+        elif altura:
+            menor_lado = int(altura)
+        else:
+            continue
+        if menor_lado >= 144:
+            resolucoes_encontradas.add(menor_lado)
+
+    # Mapeia as resoluções reais encontradas para as faixas padrão (4K, 2K, 1080p, 720p, 480p, 360p)
+    faixas_disponiveis: list[tuple[str, str]] = []
+    if resolucoes_encontradas:
+        maior_res = max(resolucoes_encontradas)
+        for alvo, rotulo in FAIXAS_QUALIDADE:
+            tem_proxima = any(abs(r - alvo) <= 140 for r in resolucoes_encontradas)
+            if tem_proxima or (alvo in (1080, 720, 480, 360) and maior_res >= alvo):
+                if alvo <= maior_res + 80:
+                    faixas_disponiveis.append((str(alvo), rotulo))
+
+    # Se o site tiver formato único (comum em alguns links diretos/redes sociais), exibe opções claras
+    if len(faixas_disponiveis) <= 1:
+        faixas_disponiveis = [
+            ("max", "🌟 Qualidade Máxima (Original)"),
+            ("720", "📺 720p HD"),
+            ("480", "📱 480p Leve"),
+        ]
+
+    return {
+        "url": url,
+        "titulo": titulo,
+        "autor": autor,
+        "duracao": duracao,
+        "faixas": faixas_disponiveis,
+    }
+
+
+def _obter_duracao_ffmpeg(arquivo: Path) -> float | None:
+    """Descobre a duração exata de um arquivo de mídia usando o FFmpeg caso os metadados não informem."""
+    if not FFMPEG_PATH:
+        return None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        [FFMPEG_PATH, "-hide_banner", "-i", str(arquivo)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=flags,
+    )
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+    if not match:
+        return None
+    h, m, s = int(match.group(1)), int(match.group(2)), float(match.group(3))
+    return h * 3600 + m * 60 + s
+
+
+def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> list[Path]:
+    """
+    Se um vídeo em 1080p/2K/4K passar do limite de 50 MB do Telegram, fatia em partes menores
+    usando '-c copy' (0% perda de qualidade e leva ~1 segundo).
+    """
+    tamanho = arquivo.stat().st_size
+    if tamanho <= MAX_TELEGRAM_BYTES:
+        return [arquivo]
+
+    if not FFMPEG_PATH:
+        raise ValueError(
+            f"O arquivo tem {tamanho / (1024 * 1024):.1f} MB (acima do limite de 50 MB do Telegram)."
+        )
+
+    duracao = duracao_total or _obter_duracao_ffmpeg(arquivo)
+    if not duracao or duracao <= 1:
+        raise ValueError(
+            f"O arquivo ficou com {tamanho / (1024 * 1024):.1f} MB (acima de 50 MB). Tente uma resolução menor!"
+        )
+
+    # Miramos em ~38 MB médios por parte para absorver variações de bitrate sem estourar 49 MB
+    alvo_bytes = 38 * 1024 * 1024
+    num_partes = max(2, math.ceil(tamanho / alvo_bytes))
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    for _tentativa in range(3):
+        duracao_fatia = duracao / num_partes
+        partes_geradas: list[Path] = []
+        estourou = False
+
+        for i in range(num_partes):
+            inicio = i * duracao_fatia
+            saida = arquivo.parent / f"parte_{i + 1:02d}{arquivo.suffix}"
+            saida.unlink(missing_ok=True)
+
+            cmd = [
+                FFMPEG_PATH,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{inicio:.2f}",
+                "-i",
+                str(arquivo),
+                "-t",
+                f"{duracao_fatia + 0.5:.2f}",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-avoid_negative_ts",
+                "make_zero",
+                str(saida),
+            ]
+            subprocess.run(cmd, check=True, creationflags=flags)
+
+            if saida.exists() and saida.stat().st_size > 0:
+                if saida.stat().st_size > MAX_TELEGRAM_BYTES:
+                    estourou = True
+                    break
+                partes_geradas.append(saida)
+
+        if not estourou and partes_geradas:
+            arquivo.unlink(missing_ok=True)
+            return partes_geradas
+
+        for p in partes_geradas:
+            p.unlink(missing_ok=True)
+        num_partes += 2
+
+    raise ValueError(
+        f"O vídeo ficou muito pesado ({tamanho / (1024 * 1024):.1f} MB). Escolha uma qualidade menor como 720p ou 480p."
+    )
+
+
+def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list[Path], str, str, float | None]:
+    """
+    Baixa o vídeo na qualidade escolhida ('max', '2160', '1440', '1080', '720', '480', '360')
+    ou extrai o áudio em MP3 320kbps ('mp3').
+    Retorna (lista_de_arquivos_prontos, titulo, autor, duracao).
+    """
+    opcoes = {
+        **_opcoes_comuns_ydl(),
+        "outtmpl": os.path.join(pasta_destino, "midia.%(ext)s"),
+        "paths": {"temp": pasta_destino, "home": pasta_destino},
+        "max_filesize": MAX_DOWNLOAD_TOTAL_BYTES,
+    }
+
+    if escolha == "mp3":
+        opcoes["format"] = "bestaudio/best"
+        if FFMPEG_PATH:
+            opcoes["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }
+            ]
+    else:
+        opcoes["format"] = "bestvideo+bestaudio/best"
+        opcoes["merge_output_format"] = "mp4"
+        opcoes["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
+
+        if escolha == "max":
+            opcoes["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
+        else:
+            opcoes["format_sort"] = [f"res:{escolha}", "vcodec:h264", "acodec:m4a"]
+
+    with yt_dlp.YoutubeDL(opcoes) as ydl:
+        info = ydl.extract_info(url, download=True)
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((item for item in info["entries"] if item), info)
+
+    titulo = info.get("title") or "Mídia baixada"
+    autor = info.get("uploader") or info.get("channel") or ""
+    duracao = info.get("duration")
+
+    arquivos = [p for p in Path(pasta_destino).iterdir() if p.is_file()]
+    if not arquivos:
+        raise RuntimeError("Nenhum arquivo foi gerado pelo download.")
+
+    if escolha == "mp3":
+        arquivos_mp3 = [p for p in arquivos if p.suffix.lower() == ".mp3"]
+        arquivo_principal = max(arquivos_mp3 or arquivos, key=lambda p: p.stat().st_size)
+    else:
+        arquivos_video = [p for p in arquivos if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
+        arquivo_principal = max(arquivos_video or arquivos, key=lambda p: p.stat().st_size)
+
+    if SALVAR_COPIA_LOCAL:
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        sufixo_q = f"_{escolha}p" if escolha.isdigit() else f"_{escolha}"
+        destino_local = DOWNLOADS_DIR / f"{limpar_nome_arquivo(titulo)}{sufixo_q}{arquivo_principal.suffix}"
+        shutil.copy2(arquivo_principal, destino_local)
+
+    partes = _dividir_arquivo_sem_perda(arquivo_principal, duracao)
+    return partes, titulo, autor, duracao
+
+
+def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+    """Organiza os botões de qualidade em grade limpa de 2 colunas + botão de MP3 + Cancelar."""
+    linhas: list[list[InlineKeyboardButton]] = []
+    linha_atual: list[InlineKeyboardButton] = []
+
+    for codigo, rotulo in faixas:
+        linha_atual.append(
+            InlineKeyboardButton(text=rotulo, callback_data=f"dl|{codigo}|{id_curto}")
+        )
+        if len(linha_atual) == 2:
+            linhas.append(linha_atual)
+            linha_atual = []
+
+    if linha_atual:
+        linhas.append(linha_atual)
+
+    linhas.append(
+        [
+            InlineKeyboardButton(
+                text="🎵 Extrair Áudio MP3 (320 kbps)",
+                callback_data=f"dl|mp3|{id_curto}",
+            )
+        ]
+    )
+    linhas.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Cancelar",
+                callback_data=f"dl|cancelar|{id_curto}",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(linhas)
+
+
+async def comando_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Responde aos comandos /start e /ajuda."""
+    texto = (
+        "👋 *Olá! Bem-vindo ao Baixaki do Sam!*\n\n"
+        "📌 *Como usar:*\n"
+        "1️⃣ Copie o link de qualquer vídeo (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, etc.) e *cole aqui*.\n"
+        "2️⃣ Escolha nos botões a *qualidade desejada* (até *1080p Full HD / 2K / 4K*) ou clique em *🎵 Extrair Áudio MP3*!\n\n"
+        "⚡ *Atalho rápido para MP3:*\n"
+        "• Você também pode enviar `/mp3 SEU_LINK` ou `/audio SEU_LINK`."
+    )
+    await update.message.reply_text(texto, parse_mode="Markdown")
+
+
+async def comando_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Atalho direto /audio ou /mp3 <link>."""
+    texto = " ".join(context.args) if context.args else ""
+    match = URL_REGEX.search(texto)
+    if not match:
+        await update.message.reply_text(
+            "Envie o comando junto com o link!\nExemplo:\n`/mp3 https://youtu.be/...`",
+            parse_mode="Markdown",
+        )
+        return
+
+    msg_status = await update.message.reply_text("🎵 Extraindo áudio MP3 (320 kbps)...")
+    await executar_download_e_enviar(
+        chat=update.effective_chat,
+        msg_referencia=update.message,
+        msg_status=msg_status,
+        url=match.group(0),
+        escolha="mp3",
+    )
+
+
+async def receber_mensagem(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Recebe o link enviado pelo usuário, consulta as qualidades disponíveis e exibe os botões."""
+    if not update.message or not update.message.text:
+        return
+
+    match = URL_REGEX.search(update.message.text)
+    if not match:
+        await update.message.reply_text(
+            "🔗 Me envie o link de um vídeo (começando com `http://` ou `https://`) para escolher a qualidade ou baixar MP3!",
+            parse_mode="Markdown",
+        )
+        return
+
+    url = match.group(0)
+    msg_analise = await update.message.reply_text(
+        "🔍 Consultando qualidades disponíveis...",
+        reply_to_message_id=update.message.message_id,
+    )
+
+    try:
+        dados = await asyncio.to_thread(_analisar_link_sync, url)
+    except Exception:
+        logger.warning("Não foi possível pré-analisar formatos de %s; exibindo opções padrão.", url)
+        dados = {
+            "url": url,
+            "titulo": "Vídeo detectado",
+            "autor": "",
+            "duracao": None,
+            "faixas": [
+                ("max", "🌟 Qualidade Máxima"),
+                ("1080", "🌟 1080p Full HD"),
+                ("720", "📺 720p HD"),
+                ("480", "📱 480p Leve"),
+            ],
+        }
+
+    id_curto = salvar_link_cache(dados)
+    teclado = montar_teclado_qualidades(id_curto, dados["faixas"])
+
+    detalhes = []
+    if dados.get("autor"):
+        detalhes.append(f"👤 {dados['autor']}")
+    dur_str = formatar_duracao(dados.get("duracao"))
+    if dur_str:
+        detalhes.append(f"⏱️ {dur_str}")
+    linha_detalhes = f"\n{'  •  '.join(detalhes)}" if detalhes else ""
+
+    texto_menu = (
+        f"🎬 {dados['titulo'][:200]}"
+        f"{linha_detalhes}\n\n"
+        "👇 Escolha a qualidade do vídeo ou extraia o MP3:"
+    )
+
+    await msg_analise.edit_text(texto_menu, reply_markup=teclado)
+
+
+async def ao_clicar_botao(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Processa o clique em um dos botões de qualidade ou MP3."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    await query.answer()
+    partes_cb = query.data.split("|")
+    if len(partes_cb) != 3:
+        return
+
+    _, escolha, id_curto = partes_cb
+
+    if escolha == "cancelar":
+        CACHE_LINKS.pop(id_curto, None)
+        await query.message.delete()
+        return
+
+    dados = CACHE_LINKS.get(id_curto)
+    url = dados["url"] if dados else None
+
+    # Fallback inteligente: se o servidor tiver reiniciado, recupera o link direto da mensagem respondida!
+    if not url and query.message and query.message.reply_to_message and query.message.reply_to_message.text:
+        match = URL_REGEX.search(query.message.reply_to_message.text)
+        if match:
+            url = match.group(0)
+
+    if not url:
+        await query.edit_message_text("⚠️ Este menu expirou. Envie o link novamente!")
+        return
+
+    nome_q = NOMES_ESCOLHA.get(escolha, f"{escolha}p")
+    titulo_previo = f"\n🎬 {dados['titulo'][:120]}" if dados and dados.get("titulo") else ""
+    icone = "🎵 Extraindo" if escolha == "mp3" else "⬇️ Baixando em"
+
+    await query.edit_message_text(f"{icone} {nome_q}...{titulo_previo}")
+
+    msg_referencia = query.message.reply_to_message or query.message
+    await executar_download_e_enviar(
+        chat=query.message.chat,
+        msg_referencia=msg_referencia,
+        msg_status=query.message,
+        url=url,
+        escolha=escolha,
+    )
+
+
+async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str, escolha: str) -> None:
+    """Baixa na qualidade pedida, envia o vídeo (ou MP3) para o Telegram e apaga tudo da pasta temporária."""
+    apenas_audio = escolha == "mp3"
+    nome_q = NOMES_ESCOLHA.get(escolha, f"{escolha}p")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="tg_dl_", dir=TEMP_DIR) as pasta_temp:
+            partes, titulo, autor, duracao = await asyncio.to_thread(
+                _baixar_midia_sync, url, pasta_temp, escolha
+            )
+
+            total_partes = len(partes)
+            for idx, arquivo in enumerate(partes, start=1):
+                sufixo_parte = f" (Parte {idx}/{total_partes})" if total_partes > 1 else ""
+                await msg_status.edit_text(
+                    f"📤 Enviando para o Telegram{sufixo_parte}..."
+                )
+
+                acao = ChatAction.UPLOAD_VOICE if apenas_audio else ChatAction.UPLOAD_VIDEO
+                await chat.send_action(action=acao)
+
+                with open(arquivo, "rb") as midia:
+                    if apenas_audio:
+                        await msg_referencia.reply_audio(
+                            audio=midia,
+                            title=f"{titulo[:90]}{sufixo_parte}",
+                            performer=autor[:64] if autor else None,
+                            caption=f"🎵 {titulo}{sufixo_parte}"[:1024],
+                            read_timeout=240,
+                            write_timeout=240,
+                        )
+                    else:
+                        legenda = f"🎬 {titulo} [{nome_q}]{sufixo_parte}"[:1024]
+                        await msg_referencia.reply_video(
+                            video=midia,
+                            caption=legenda,
+                            supports_streaming=True,
+                            read_timeout=240,
+                            write_timeout=240,
+                        )
+
+        await msg_status.delete()
+
+    except ValueError as erro_tamanho:
+        await msg_status.edit_text(f"⚠️ {erro_tamanho}")
+    except Exception as erro:
+        logger.exception("Erro ao baixar URL %s (escolha=%s)", url, escolha)
+        detalhe = str(erro).splitlines()[-1][:250] if str(erro) else "Erro desconhecido"
+        if "File is larger than max-filesize" in detalhe:
+            await msg_status.edit_text(
+                "⚠️ Esse vídeo nessa resolução ultrapassa 450 MB. Envie o link novamente e escolha uma resolução menor (como 720p ou 480p)!"
+            )
+            return
+        await msg_status.edit_text(
+            "❌ *Não consegui baixar esse link.*\n\n"
+            "Verifique se o vídeo é público e não exige login.\n"
+            f"`Detalhe: {detalhe}`",
+            parse_mode="Markdown",
+        )
+
+
+async def tratar_erro(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Evita poluir o log com tracebacks gigantes em oscilações normais de internet."""
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        logger.warning("Oscilação temporária de rede com o Telegram: %s", context.error)
+        return
+    logger.error("Erro inesperado no bot:", exc_info=context.error)
+
+
+def criar_aplicacao() -> Application:
+    app = ApplicationBuilder().token(TOKEN).concurrent_updates(True).build()
+    app.add_handler(CommandHandler(["start", "ajuda", "help"], comando_start))
+    app.add_handler(CommandHandler(["audio", "mp3"], comando_audio))
+    app.add_handler(CallbackQueryHandler(ao_clicar_botao, pattern=r"^dl\|"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receber_mensagem))
+    app.add_error_handler(tratar_erro)
+    return app
+
+
+async def rodar_na_nuvem(porta: int, url_webhook_base: str | None) -> None:
+    """
+    Roda um servidor HTTP leve na porta exigida pela nuvem (/health -> 200 OK).
+    - Se houver URL pública HTTPS (Render, Koyeb, Railway), ativa Webhook oficial instantâneo.
+    - Caso contrário, mantém Long Polling + endpoint /health vivo.
+    """
+    from aiohttp import web
+
+    app = criar_aplicacao()
+    segredo = hashlib.sha256((TOKEN or "").encode()).hexdigest()[:32]
+    caminho_webhook = "/telegram"
+
+    async def healthcheck(_request: web.Request) -> web.Response:
+        modo = "webhook" if url_webhook_base else "polling"
+        return web.json_response({"status": "online", "mode": modo})
+
+    async def receber_webhook(request: web.Request) -> web.Response:
+        if request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != segredo:
+            return web.Response(status=403, text="Forbidden")
+        dados = await request.json()
+        update = Update.de_json(dados, app.bot)
+        if update:
+            await app.update_queue.put(update)
+        return web.Response(status=200, text="OK")
+
+    servidor = web.Application()
+    servidor.router.add_get("/", healthcheck)
+    servidor.router.add_get("/health", healthcheck)
+    if url_webhook_base:
+        servidor.router.add_post(caminho_webhook, receber_webhook)
+
+    runner = web.AppRunner(servidor)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=porta)
+    await site.start()
+    logger.info("🌐 Servidor HTTP de saúde ativo na porta %d (/health)", porta)
+
+    async with app:
+        await app.start()
+        info_bot = await app.bot.get_me()
+
+        if url_webhook_base:
+            url_completa = f"{url_webhook_base.rstrip('/')}{caminho_webhook}"
+            await app.bot.set_webhook(
+                url=url_completa,
+                secret_token=segredo,
+                drop_pending_updates=False,
+            )
+            logger.info(
+                "✅ Bot ONLINE 24/7 via Webhook (%s) -> https://t.me/%s",
+                url_completa,
+                info_bot.username,
+            )
+        else:
+            await app.bot.delete_webhook(drop_pending_updates=False)
+            await app.updater.start_polling(drop_pending_updates=False, bootstrap_retries=-1)
+            logger.info(
+                "✅ Bot ONLINE 24/7 via Polling na nuvem -> https://t.me/%s",
+                info_bot.username,
+            )
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if not url_webhook_base and app.updater.running:
+                await app.updater.stop()
+            await app.stop()
+            await runner.cleanup()
+
+
+async def ao_iniciar_local(app: Application) -> None:
+    info_bot = await app.bot.get_me()
+    logger.info("✅ Bot online localmente! Acesse no Telegram: https://t.me/%s", info_bot.username)
+
+
+def main() -> None:
+    if not TOKEN or TOKEN == "coloque_seu_token_aqui":
+        raise RuntimeError(
+            "Configure a variável de ambiente TELEGRAM_BOT_TOKEN antes de iniciar o bot!"
+        )
+
+    if not garantir_instancia_unica():
+        logger.info("O bot já está rodando em segundo plano! Encerrando cópia duplicada.")
+        return
+
+    limpar_temp_antigo()
+    logger.info("Pasta base: %s", BASE_DIR)
+    logger.info("FFmpeg detectado em: %s", FFMPEG_PATH or "Não encontrado (modo básico)")
+
+    # Se a variável PORT estiver definida, estamos rodando em um container na nuvem!
+    if PORTA_CLOUD:
+        asyncio.run(rodar_na_nuvem(int(PORTA_CLOUD), WEBHOOK_URL))
+        return
+
+    # Modo PC Local (Windows)
+    while True:
+        try:
+            logger.info("Iniciando conexão local com o Telegram...")
+            app = criar_aplicacao()
+            app.post_init = ao_iniciar_local
+            app.run_polling(drop_pending_updates=False, bootstrap_retries=-1)
+            break
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("Bot encerrado pelo usuário.")
+            break
+        except Exception:
+            logger.exception("Queda inesperada detectada. Reconectando em 10 segundos...")
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()
