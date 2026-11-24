@@ -197,18 +197,45 @@ def limpar_nome_arquivo(nome: str) -> str:
     return limpo[:120] or "midia"
 
 
-def _opcoes_comuns_ydl() -> dict:
+def _preparar_cookies_gravavel(pasta_destino: str | Path) -> str | None:
+    """
+    Localiza cookies em /etc/secrets/cookies.txt (Render Secret Files), variável COOKIES_TXT
+    ou arquivo local cookies.txt, copiando para pasta gravável (pois /etc/secrets é somente leitura).
+    """
+    candidatos = [
+        Path("/etc/secrets/cookies.txt"),
+        ARQUIVO_COOKIES,
+    ]
+    for origem in candidatos:
+        try:
+            if origem.exists() and origem.stat().st_size > 0:
+                destino = Path(pasta_destino) / "cookies_runtime.txt"
+                shutil.copy2(origem, destino)
+                return str(destino)
+        except Exception:
+            continue
+    return None
+
+
+def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR) -> dict:
+    runtimes_js: dict[str, dict] = {"deno": {}}
+    if shutil.which("node") or shutil.which("nodejs"):
+        runtimes_js["node"] = {}
+
     opcoes: dict = {
         "cachedir": str(CACHE_DIR),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "geo_bypass": True,
+        "js_runtimes": runtimes_js,
     }
     if FFMPEG_PATH:
         opcoes["ffmpeg_location"] = FFMPEG_PATH
-    if ARQUIVO_COOKIES.exists() and ARQUIVO_COOKIES.stat().st_size > 0:
-        opcoes["cookiefile"] = str(ARQUIVO_COOKIES)
+
+    caminho_cookies = _preparar_cookies_gravavel(pasta_cookies)
+    if caminho_cookies:
+        opcoes["cookiefile"] = caminho_cookies
     return opcoes
 
 
@@ -219,7 +246,7 @@ def _analisar_link_sync(url: str) -> dict:
         info = ydl.extract_info(url, download=False)
 
     if info.get("_type") == "playlist" and info.get("entries"):
-        info = next((item for item in info["entries"] if item), info)
+        info = next(( item for item in info["entries"] if item ), info)
 
     titulo = info.get("title") or "Vídeo"
     autor = info.get("uploader") or info.get("channel") or ""
@@ -246,6 +273,7 @@ def _analisar_link_sync(url: str) -> dict:
     if resolucoes_encontradas:
         maior_res = max(resolucoes_encontradas)
         for alvo, rotulo in FAIXAS_QUALIDADE:
+            # Inclui a faixa se existir resolução próxima ou superior que possa atender aquela escolha
             tem_proxima = any(abs(r - alvo) <= 140 for r in resolucoes_encontradas)
             if tem_proxima or (alvo in (1080, 720, 480, 360) and maior_res >= alvo):
                 if alvo <= maior_res + 80:
@@ -371,7 +399,7 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
     Retorna (lista_de_arquivos_prontos, titulo, autor, duracao).
     """
     opcoes = {
-        **_opcoes_comuns_ydl(),
+        **_opcoes_comuns_ydl(pasta_destino),
         "outtmpl": os.path.join(pasta_destino, "midia.%(ext)s"),
         "paths": {"temp": pasta_destino, "home": pasta_destino},
         "max_filesize": MAX_DOWNLOAD_TOTAL_BYTES,
@@ -393,8 +421,10 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
         opcoes["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
 
         if escolha == "max":
+            # Prioriza a maior resolução disponível, preferindo H.264/M4A em caso de empate
             opcoes["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
         else:
+            # Prioriza exatamente a resolução escolhida pelo usuário (ex: res:1080, res:720)
             opcoes["format_sort"] = [f"res:{escolha}", "vcodec:h264", "acodec:m4a"]
 
     with yt_dlp.YoutubeDL(opcoes) as ydl:
@@ -444,6 +474,7 @@ def montar_teclado_qualidades(id_curto: str, faixas: list[tuple[str, str]]) -> I
     if linha_atual:
         linhas.append(linha_atual)
 
+    # Botão dedicado de extração de MP3 em alta qualidade
     linhas.append(
         [
             InlineKeyboardButton(
