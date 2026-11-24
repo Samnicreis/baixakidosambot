@@ -229,6 +229,7 @@ def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR) -> dict:
         "no_warnings": True,
         "geo_bypass": True,
         "js_runtimes": runtimes_js,
+        "remote_components": ["ejs:github"],
     }
     if FFMPEG_PATH:
         opcoes["ffmpeg_location"] = FFMPEG_PATH
@@ -241,7 +242,7 @@ def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR) -> dict:
 
 def _analisar_link_sync(url: str) -> dict:
     """Consulta título, duração e resoluções reais disponíveis sem baixar o vídeo ainda."""
-    opcoes = _opcoes_comuns_ydl()
+    opcoes = {**_opcoes_comuns_ydl(), "format": "bestvideo*+bestaudio/best"}
     with yt_dlp.YoutubeDL(opcoes) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -416,7 +417,7 @@ def _baixar_midia_sync(url: str, pasta_destino: str, escolha: str) -> tuple[list
                 }
             ]
     else:
-        opcoes["format"] = "bestvideo+bestaudio/best"
+        opcoes["format"] = "bestvideo*+bestaudio/best"
         opcoes["merge_output_format"] = "mp4"
         opcoes["postprocessor_args"] = {"merger": ["-movflags", "+faststart"]}
 
@@ -796,8 +797,10 @@ def main() -> None:
         return
 
     limpar_temp_antigo()
+    tem_cookies = Path("/etc/secrets/cookies.txt").exists() or ARQUIVO_COOKIES.exists()
     logger.info("Pasta base: %s", BASE_DIR)
     logger.info("FFmpeg detectado em: %s", FFMPEG_PATH or "Não encontrado (modo básico)")
+    logger.info("Deno JS detectado em: %s | Cookies ativos: %s", shutil.which("deno") or "Não", "Sim" if tem_cookies else "Não")
 
     # Se a variável PORT estiver definida, estamos rodando em um container na nuvem!
     if PORTA_CLOUD:

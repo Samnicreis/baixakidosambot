@@ -4,10 +4,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-# Instala FFmpeg (para juntar áudio/vídeo em MP4) e Node.js (usado pelo yt-dlp no YouTube)
+# Copia o binário oficial do Deno 2.x (exigido pelo yt-dlp para decodificar YouTube em 1080p/4K)
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
+# Instala FFmpeg (para juntar áudio/vídeo em MP4 e extrair MP3)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    nodejs \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
