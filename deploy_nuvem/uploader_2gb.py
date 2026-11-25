@@ -22,10 +22,16 @@ logger = logging.getLogger(__name__)
 
 # Limites dinâmicos conforme ativação do MTProto 2GB
 BYTES_LIMITE_2GB = int(1990 * 1024 * 1024)  # ~1.99 GB (margem segura dentro dos 2000 MB do Telegram)
-BYTES_LIMITE_PADRAO = int(49.0 * 1024 * 1024)  # 49 MB caso API_ID/API_HASH ainda não estejam no .env
+BYTES_LIMITE_PADRAO = int(49.0 * 1024 * 1024)  # 49 MB caso API_ID/API_HASH não estejam configurados
+
+# Número de conexões TCP independentes abertas em paralelo direto ao Data Center do Telegram (estilo IDM)
+NUM_CONEXOES_TCP = 16
+PIPELINE_POR_CONEXAO = 2  # 32 blocos de 512 KB voando simultaneamente na rede!
 
 _CLIENTE_MTPROTO = None
 _LOCK_MTPROTO = asyncio.Lock()
+_POOL_SENDERS: list = []
+_LOCK_POOL = asyncio.Lock()
 
 
 def obter_credenciais_mtproto() -> tuple[int | None, str | None]:
@@ -46,12 +52,11 @@ def limite_upload_bytes() -> int:
 
 
 def limite_zip_bytes() -> int:
-    # Em modo 2GB, cada pacote .ZIP comporta até 1.90 GB (~300 músicas num único ZIP!) antes de criar Parte 2
     return int(1900 * 1024 * 1024) if modo_2gb_ativo() else int(47.5 * 1024 * 1024)
 
 
 async def obter_cliente_mtproto(token_bot: str):
-    """Inicializa e mantém ativa uma conexão MTProto de alta velocidade com cryptg nativo."""
+    """Inicializa e mantém ativa a sessão principal MTProto."""
     global _CLIENTE_MTPROTO
     api_id, api_hash = obter_credenciais_mtproto()
     if not api_id or not api_hash:
@@ -76,26 +81,101 @@ async def obter_cliente_mtproto(token_bot: str):
         )
         await cliente.start(bot_token=token_bot)
         _CLIENTE_MTPROTO = cliente
-        logger.info("⚡ Motor MTProto 2GB Turbo conectado com sucesso (cryptg ativo)!")
+        logger.info("⚡ Motor MTProto 2GB conectado ao DC %s (%s)!", cliente.session.dc_id, cliente.session.server_address)
         return _CLIENTE_MTPROTO
 
 
-async def _upload_turbo_paralelo(cliente, arquivo: Path, progresso_cb=None, conexoes_paralelas: int = 8):
+async def _criar_sender_dedicado(cliente):
     """
-    Envia arquivos grandes (> 10 MB até 2 GB) usando 8 blocos de 512 KB em paralelo (pipelining MTProto),
-    multiplicando a velocidade de upload em até 6x-8x comparado ao envio sequencial tradicional!
+    Abre um socket TCP totalmente independente para o Data Center do Telegram compartilhando a mesma auth_key.
+    Cada socket ganha sua própria janela de congestionamento TCP e cota de banda no servidor do Telegram!
+    """
+    from telethon.network import MTProtoSender
+    from telethon.tl import functions
+    from telethon.tl.alltlobjects import LAYER
+
+    sender = MTProtoSender(cliente.session.auth_key, loggers=cliente._log)
+    conexao = cliente._connection(
+        cliente.session.server_address,
+        cliente.session.port,
+        cliente.session.dc_id,
+        loggers=cliente._log,
+        proxy=cliente._proxy,
+        local_addr=cliente._local_addr,
+    )
+    await sender.connect(conexao)
+    init_req = functions.InitConnectionRequest(
+        api_id=cliente.api_id,
+        device_model="BaixakiMultiSocket",
+        system_version="1.0",
+        app_version="2.0",
+        system_lang_code="pt",
+        lang_pack="",
+        lang_code="pt",
+        query=functions.help.GetConfigRequest(),
+    )
+    await sender.send(
+        functions.InvokeWithLayerRequest(
+            LAYER,
+            functions.InvokeWithoutUpdatesRequest(init_req),
+        )
+    )
+    return sender
+
+
+async def _obter_pool_senders(cliente, quantidade: int) -> list:
+    """Garante N conexões TCP independentes prontas e aquecidas em paralelo."""
+    global _POOL_SENDERS
+    async with _LOCK_POOL:
+        ativos = [s for s in _POOL_SENDERS if s is not None and s.is_connected()]
+        faltam = max(0, quantidade - len(ativos))
+        if faltam > 0:
+            novos = await asyncio.gather(
+                *(_criar_sender_dedicado(cliente) for _ in range(faltam)),
+                return_exceptions=True,
+            )
+            for s in novos:
+                if not isinstance(s, Exception) and s is not None:
+                    ativos.append(s)
+        _POOL_SENDERS = ativos
+        return list(_POOL_SENDERS[:quantidade]) or [cliente._sender]
+
+
+async def _upload_turbo_paralelo(
+    cliente,
+    arquivo: Path,
+    progresso_cb=None,
+    num_conexoes: int = NUM_CONEXOES_TCP,
+):
+    """
+    Upload Multi-Conexão Estilo IDM:
+    Divide o arquivo em blocos de 512 KB e bombeia simultaneamente por até 16 conexões TCP
+    independentes (com 2 blocos em pipeline por conexão = 32 blocos em voo simultâneo)!
     """
     tamanho_total = arquivo.stat().st_size
-    if tamanho_total <= 10 * 1024 * 1024:
+    if tamanho_total <= 1024 * 1024:
         return await cliente.upload_file(str(arquivo), part_size_kb=512, progress_callback=progresso_cb)
 
-    from telethon.tl.functions.upload import SaveBigFilePartRequest
-    from telethon.tl.types import InputFileBig
+    from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+    from telethon.tl.types import InputFile, InputFileBig
 
-    part_size = 512 * 1024  # 512 KB (máximo permitido pelo protocolo MTProto)
+    eh_grande = tamanho_total > 10 * 1024 * 1024
+    part_size = 512 * 1024  # 512 KB (máximo permitido pelo MTProto)
     total_parts = math.ceil(tamanho_total / part_size)
     file_id = secrets.randbits(63) or 1
-    semaforo = asyncio.Semaphore(conexoes_paralelas)
+
+    qtd_sockets = min(num_conexoes, max(1, total_parts))
+    senders = await _obter_pool_senders(cliente, qtd_sockets)
+    qtd_real = len(senders)
+
+    fila_partes: asyncio.Queue[int | None] = asyncio.Queue()
+    for idx in range(total_parts):
+        fila_partes.put_nowait(idx)
+
+    total_workers = qtd_real * PIPELINE_POR_CONEXAO
+    for _ in range(total_workers):
+        fila_partes.put_nowait(None)
+
     bytes_concluidos = 0
 
     def _ler_bloco(indice_parte: int) -> bytes:
@@ -103,29 +183,60 @@ async def _upload_turbo_paralelo(cliente, arquivo: Path, progresso_cb=None, cone
             f.seek(indice_parte * part_size)
             return f.read(part_size)
 
-    async def _enviar_parte(indice_parte: int) -> None:
+    async def _worker_socket(worker_idx: int) -> None:
         nonlocal bytes_concluidos
-        async with semaforo:
+        sender_atual = senders[worker_idx % qtd_real]
+
+        while True:
+            indice_parte = await fila_partes.get()
+            if indice_parte is None:
+                return
+
             dados = await asyncio.to_thread(_ler_bloco, indice_parte)
-            await cliente(
-                SaveBigFilePartRequest(
+            if eh_grande:
+                req = SaveBigFilePartRequest(
                     file_id=file_id,
                     file_part=indice_parte,
                     file_total_parts=total_parts,
                     bytes=dados,
                 )
-            )
-            bytes_concluidos += len(dados)
-            if progresso_cb:
-                await progresso_cb(bytes_concluidos, tamanho_total)
+            else:
+                req = SaveFilePartRequest(
+                    file_id=file_id,
+                    file_part=indice_parte,
+                    bytes=dados,
+                )
 
-    # Executa em janelas de 32 partes (16 MB por janela) para manter uso de RAM mínimo e velocidade máxima
-    janela = 32
-    for base in range(0, total_parts, janela):
-        fim = min(base + janela, total_parts)
-        await asyncio.gather(*(_enviar_parte(i) for i in range(base, fim)))
+            enviado_ok = False
+            for tentativa in range(3):
+                try:
+                    if not sender_atual.is_connected():
+                        sender_atual = await _criar_sender_dedicado(cliente)
+                    await sender_atual.send(req)
+                    enviado_ok = True
+                    break
+                except Exception as e:
+                    if tentativa == 2:
+                        logger.warning("Fallback para conexão principal na parte %d: %s", indice_parte, e)
+                        await cliente(req)
+                        enviado_ok = True
+                    else:
+                        await asyncio.sleep(0.3 * (tentativa + 1))
+                        try:
+                            sender_atual = await _criar_sender_dedicado(cliente)
+                        except Exception:
+                            sender_atual = cliente._sender
 
-    return InputFileBig(id=file_id, parts=total_parts, name=arquivo.name)
+            if enviado_ok:
+                bytes_concluidos += len(dados)
+                if progresso_cb:
+                    await progresso_cb(bytes_concluidos, tamanho_total)
+
+    await asyncio.gather(*(_worker_socket(w) for w in range(total_workers)))
+
+    if eh_grande:
+        return InputFileBig(id=file_id, parts=total_parts, name=arquivo.name)
+    return InputFile(id=file_id, parts=total_parts, name=arquivo.name, md5_checksum="")
 
 
 def _extrair_metadados_video_ffmpeg(arquivo: Path, ffmpeg_path: str | None) -> tuple[int, int, int, bytes | None]:
@@ -199,7 +310,7 @@ async def enviar_video_inteligente(
     tamanho = arquivo.stat().st_size
     cliente = await obter_cliente_mtproto(token_bot) if modo_2gb_ativo() else None
 
-    if cliente and tamanho > 5 * 1024 * 1024:
+    if cliente and tamanho > 3 * 1024 * 1024:
         from telethon.tl.types import DocumentAttributeVideo
 
         duracao, largura, altura, thumb_bytes = await asyncio.to_thread(
@@ -211,7 +322,7 @@ async def enviar_video_inteligente(
         async def _progresso(enviado: int, total: int) -> None:
             nonlocal ultimo_update
             agora = time.monotonic()
-            if not status_id or (agora - ultimo_update) < 3.0:
+            if not status_id or (agora - ultimo_update) < 2.5:
                 return
             ultimo_update = agora
             pct = int((enviado / max(total, 1)) * 100)
@@ -221,17 +332,17 @@ async def enviar_video_inteligente(
                     chat_id=chat_id,
                     message_id=status_id,
                     text=(
-                        f"🚀 Enviando vídeo (Turbo 2GB): {pct}%\n"
+                        f"🚀 Enviando vídeo (16x Multi-Conexão): {pct}%\n"
                         f"📦 {enviado / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB  •  ⚡ {vel:.1f} MB/s"
                     ),
                 )
             except Exception:
                 pass
 
-        input_file = await _upload_turbo_paralelo(cliente, arquivo, progresso_cb=_progresso)
-        input_thumb = await cliente.upload_file(thumb_bytes, file_name="thumb.jpg") if thumb_bytes else None
-
         try:
+            input_file = await _upload_turbo_paralelo(cliente, arquivo, progresso_cb=_progresso)
+            input_thumb = await cliente.upload_file(thumb_bytes, file_name="thumb.jpg") if thumb_bytes else None
+
             await cliente.send_file(
                 entity=chat_id,
                 file=input_file,
@@ -284,12 +395,11 @@ async def enviar_audio_inteligente(
     tamanho = arquivo.stat().st_size
     cliente = await obter_cliente_mtproto(token_bot) if modo_2gb_ativo() else None
 
-    # Se o MTProto 2GB estiver ativo, usa também para áudios (muito mais rápido que HTTP Bot API!)
     if cliente:
         from telethon.tl.types import DocumentAttributeAudio
 
         try:
-            input_file = await _upload_turbo_paralelo(cliente, arquivo, conexoes_paralelas=4)
+            input_file = await _upload_turbo_paralelo(cliente, arquivo, num_conexoes=6)
             input_thumb = await cliente.upload_file(capa_bytes, file_name="cover.jpg") if capa_bytes else None
             await cliente.send_file(
                 entity=chat_id,
@@ -336,6 +446,7 @@ async def enviar_documento_inteligente(
     arquivo: Path,
     legenda: str,
 ) -> None:
+    tamanho = arquivo.stat().st_size
     cliente = await obter_cliente_mtproto(token_bot) if modo_2gb_ativo() else None
 
     if cliente:
@@ -345,7 +456,7 @@ async def enviar_documento_inteligente(
         async def _progresso(enviado: int, total: int) -> None:
             nonlocal ultimo_update
             agora = time.monotonic()
-            if not status_id or (agora - ultimo_update) < 3.0:
+            if not status_id or (agora - ultimo_update) < 2.5:
                 return
             ultimo_update = agora
             pct = int((enviado / max(total, 1)) * 100)
@@ -355,7 +466,7 @@ async def enviar_documento_inteligente(
                     chat_id=chat_id,
                     message_id=status_id,
                     text=(
-                        f"🚀 Enviando .ZIP (Turbo 2GB): {pct}%\n"
+                        f"🚀 Enviando .ZIP (16x Multi-Conexão): {pct}%\n"
                         f"📦 {enviado / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB  •  ⚡ {vel:.1f} MB/s"
                     ),
                 )

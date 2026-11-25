@@ -1,12 +1,13 @@
-# 🎬 Baixaki do Sam — Telegram Video & MP3 Bot
+# 🎬 Baixaki do Sam — Bot 24/7 Híbrido + 2 GB Multi-Conexão (`D:\TelegramVideoBot`)
 
-Bot do Telegram desenvolvido em Python para baixar vídeos de diversas plataformas (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook e mais de 1.000 sites) com seleção interativa de qualidade (até **4K / 1080p Full HD**) e extração de áudio em **MP3 (320 kbps)**.
+Bot do Telegram (@baixaki_do_sam_bot) com suporte a:
+- **Vídeos em até 4K / 2K / 1080p Full HD** de mais de 1.000 sites.
+- **Playlists e Álbuns completos (YouTube e Spotify)** em MP3 separadas no chat ou em pacote `.ZIP`.
+- **Modo 2 GB Multi-Conexão (16 Sockets TCP MTProto + `cryptg`):** envia arquivos únicos de até **2.000 MB (2 GB)** em alta velocidade.
+- **Modo Híbrido Automático:** nuvem 24h no Render + Turbo Residencial invisível no Windows (`D:\TelegramVideoBot`).
 
-## ✨ Funcionalidades
-- 🔍 **Menu interativo de resoluções:** escolha entre 4K, 2K, 1080p Full HD, 720p, 480p ou 360p direto nos botões do chat.
-- 🎵 **Extração de MP3 (320 kbps):** converte o áudio em alta qualidade com metadados de título e artista.
-- ✂️ **Divisão automática sem perda de qualidade:** vídeos acima do limite de 50 MB do Telegram são divididos via `FFmpeg` mantendo 100% da resolução original.
-- ☁️ **Pronto para Nuvem 24/7:** suporte nativo a Docker, Webhook oficial criptografado e rota `/health`.
-
-## 🛠️ Tecnologias
-- Python 3.12 • `python-telegram-bot` • `yt-dlp` • `FFmpeg` • `aiohttp` • Docker
+## Arquivos Principais
+- `bot.py` — Central principal (Webhook na nuvem + Menus interativos).
+- `playlists.py` — Extrator paralelo (8 downloads simultâneos) de Spotify e YouTube + empacotador `.ZIP`.
+- `uploader_2gb.py` — Motor de upload paralelo de 16 conexões TCP independentes (até 2 GB por arquivo).
+- `auxiliar_pc.py` — Agente invisível residencial iniciado automaticamente com o Windows.
