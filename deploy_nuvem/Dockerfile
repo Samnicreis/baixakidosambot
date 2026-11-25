@@ -18,7 +18,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py playlists.py ./
+COPY bot.py playlists.py uploader_2gb.py ./
 
 # Cria usuário não-root por segurança e compatibilidade em qualquer nuvem
 RUN useradd -m -u 1000 botuser && chown -R botuser:botuser /app

@@ -52,6 +52,12 @@ from playlists import (
     identificar_tipo_link,
     processar_colecao_audio,
 )
+from uploader_2gb import (
+    enviar_audio_inteligente,
+    enviar_video_inteligente,
+    limite_upload_bytes,
+    modo_2gb_ativo,
+)
 
 # Carrega variáveis do arquivo .env (se existir localmente; na nuvem vêm do painel)
 load_dotenv(BASE_DIR / ".env")
@@ -249,7 +255,11 @@ def _preparar_cookies_gravavel(pasta_destino: str | Path) -> str | None:
 
 
 def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR, usar_cookies: bool = True) -> dict:
-    runtimes_js: dict[str, dict] = {"deno": {}}
+    deno_venv = BASE_DIR / ".venv" / "Scripts" / "deno.exe"
+    if deno_venv.exists():
+        runtimes_js: dict[str, dict] = {"deno": {"path": str(deno_venv)}}
+    else:
+        runtimes_js = {"deno": {}}
     if shutil.which("node") or shutil.which("nodejs"):
         runtimes_js["node"] = {}
 
@@ -261,6 +271,7 @@ def _opcoes_comuns_ydl(pasta_cookies: str | Path = TEMP_DIR, usar_cookies: bool 
         "geo_bypass": True,
         "js_runtimes": runtimes_js,
         "remote_components": ["ejs:github"],
+        "concurrent_fragment_downloads": 8,
     }
     if FFMPEG_PATH:
         opcoes["ffmpeg_location"] = FFMPEG_PATH
@@ -345,21 +356,23 @@ def _obter_duracao_ffmpeg(arquivo: Path) -> float | None:
 
 def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> list[Path]:
     tamanho = arquivo.stat().st_size
-    if tamanho <= MAX_TELEGRAM_BYTES:
+    max_bytes = limite_upload_bytes()
+    if tamanho <= max_bytes:
         return [arquivo]
 
+    limite_mb = int(max_bytes / (1024 * 1024))
     if not FFMPEG_PATH:
         raise ValueError(
-            f"O arquivo tem {tamanho / (1024 * 1024):.1f} MB (acima do limite de 50 MB do Telegram)."
+            f"O arquivo tem {tamanho / (1024 * 1024):.1f} MB (acima do limite de {limite_mb} MB)."
         )
 
     duracao = duracao_total or _obter_duracao_ffmpeg(arquivo)
     if not duracao or duracao <= 1:
         raise ValueError(
-            f"O arquivo ficou com {tamanho / (1024 * 1024):.1f} MB (acima de 50 MB). Tente uma resolução menor!"
+            f"O arquivo ficou com {tamanho / (1024 * 1024):.1f} MB (acima de {limite_mb} MB). Tente uma resolução menor!"
         )
 
-    alvo_bytes = 38 * 1024 * 1024
+    alvo_bytes = int(max_bytes * 0.80)
     num_partes = max(2, math.ceil(tamanho / alvo_bytes))
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -396,7 +409,7 @@ def _dividir_arquivo_sem_perda(arquivo: Path, duracao_total: float | None) -> li
             subprocess.run(cmd, check=True, creationflags=flags)
 
             if saida.exists() and saida.stat().st_size > 0:
-                if saida.stat().st_size > MAX_TELEGRAM_BYTES:
+                if saida.stat().st_size > max_bytes:
                     estourou = True
                     break
                 partes_geradas.append(saida)
@@ -619,6 +632,7 @@ async def comando_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if pc_esta_online()
             else "\n☁️ *Modo Nuvem 24h:* Online ✅ *(PC auxiliar desligado)*"
         )
+    limite_txt = "\n🚀 *Limite por arquivo:* 2 GB (Turbo MTProto Ativo ✅)" if modo_2gb_ativo() else ""
 
     texto = (
         "👋 *Olá! Bem-vindo ao Baixaki do Sam!*\n\n"
@@ -629,7 +643,7 @@ async def comando_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "• Cole o link da playlist do *Spotify* ou *YouTube* e escolha:\n"
         "  — *🎵 Todas em MP3 separadas no chat*\n"
         "  — *📦 Todas juntas em um arquivo .ZIP*"
-        f"{modo_txt}"
+        f"{modo_txt}{limite_txt}"
     )
     await update.message.reply_text(texto, parse_mode="Markdown")
 
@@ -895,6 +909,7 @@ async def executar_colecao_hibrida(
         try:
             await processar_colecao_audio(
                 bot=bot,
+                token_bot=TOKEN,
                 chat_id=chat.id,
                 reply_id=msg_referencia.message_id,
                 status_id=msg_status.message_id,
@@ -904,6 +919,7 @@ async def executar_colecao_hibrida(
                 temp_dir=TEMP_DIR,
                 opcoes_base=_opcoes_comuns_ydl(),
                 ffmpeg_path=FFMPEG_PATH,
+                workers_download=3,
             )
             return
         except Exception as erro_nuvem:
@@ -930,6 +946,7 @@ async def executar_colecao_hibrida(
     try:
         await processar_colecao_audio(
             bot=bot,
+            token_bot=TOKEN,
             chat_id=chat.id,
             reply_id=msg_referencia.message_id,
             status_id=msg_status.message_id,
@@ -939,6 +956,7 @@ async def executar_colecao_hibrida(
             temp_dir=TEMP_DIR,
             opcoes_base=_opcoes_comuns_ydl(usar_cookies=False),
             ffmpeg_path=FFMPEG_PATH,
+            workers_download=8,
         )
     except Exception as erro:
         logger.exception("Erro ao processar coleção %s", url_alvo)
@@ -962,10 +980,12 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
         ):
             return
 
+    limite_dl = int(2000 * 1024 * 1024) if modo_2gb_ativo() else MAX_DOWNLOAD_TOTAL_BYTES
+
     try:
         with tempfile.TemporaryDirectory(prefix="tg_dl_", dir=TEMP_DIR) as pasta_temp:
             partes, titulo, autor, duracao = await asyncio.to_thread(
-                _baixar_midia_sync, url, pasta_temp, escolha
+                _baixar_midia_sync, url, pasta_temp, escolha, limite_dl
             )
 
             total_partes = len(partes)
@@ -976,25 +996,31 @@ async def executar_download_e_enviar(chat, msg_referencia, msg_status, url: str,
                 acao = ChatAction.UPLOAD_VOICE if apenas_audio else ChatAction.UPLOAD_VIDEO
                 await chat.send_action(action=acao)
 
-                with open(arquivo, "rb") as midia:
-                    if apenas_audio:
-                        await msg_referencia.reply_audio(
-                            audio=midia,
-                            title=f"{titulo[:90]}{sufixo_parte}",
-                            performer=autor[:64] if autor else None,
-                            caption=f"🎵 {titulo}{sufixo_parte}"[:1024],
-                            read_timeout=240,
-                            write_timeout=240,
-                        )
-                    else:
-                        legenda = f"🎬 {titulo} [{nome_q}]{sufixo_parte}"[:1024]
-                        await msg_referencia.reply_video(
-                            video=midia,
-                            caption=legenda,
-                            supports_streaming=True,
-                            read_timeout=240,
-                            write_timeout=240,
-                        )
+                if apenas_audio:
+                    await enviar_audio_inteligente(
+                        bot=msg_status.get_bot(),
+                        token_bot=TOKEN,
+                        chat_id=chat.id,
+                        reply_id=msg_referencia.message_id,
+                        arquivo=arquivo,
+                        titulo=f"{titulo[:90]}{sufixo_parte}",
+                        artista=autor[:64] if autor else None,
+                        capa_bytes=None,
+                        legenda=f"🎵 {titulo}{sufixo_parte}"[:1024],
+                        duracao=int(duracao or 0),
+                    )
+                else:
+                    legenda = f"🎬 {titulo} [{nome_q}]{sufixo_parte}"[:1024]
+                    await enviar_video_inteligente(
+                        bot=msg_status.get_bot(),
+                        token_bot=TOKEN,
+                        chat_id=chat.id,
+                        reply_id=msg_referencia.message_id,
+                        status_id=msg_status.message_id,
+                        arquivo=arquivo,
+                        legenda=legenda,
+                        ffmpeg_path=FFMPEG_PATH,
+                    )
 
         await msg_status.delete()
 
